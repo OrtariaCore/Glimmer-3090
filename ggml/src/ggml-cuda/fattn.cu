@@ -13,7 +13,7 @@
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_q4_1, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_1, half2, 4, dequantize_V_q4_1<half, 4>, use_swizzle> {};
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_1, half2, 4, dequantize_V_q4_1<half, 4, true>, use_swizzle> {};
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)

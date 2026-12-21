@@ -370,7 +370,7 @@ static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CU
     }
 }
 
-template <typename T, int ne>
+template <typename T, int ne, bool use_byte_perm = false>
 static __device__ __forceinline__ void dequantize_V_q4_1(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     const block_q4_1 * x = (const block_q4_1 *) vx;
 
@@ -394,6 +394,16 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * GGML_CUDA_
 
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
+#if defined(__CUDA_ARCH__)
+            if constexpr (use_byte_perm) {
+                // In FP16, 1024 + q has the bits 0x6400 | q for each 4-bit value.
+                const uint32_t bits = __byte_perm(q, 0x64, l0 == 0 ? 0x4140 : 0x4342);
+                half2 values;
+                ggml_cuda_memcpy_1<4>(&values, &bits);
+                ((half2 *) dst)[l0/2] = d * (values - __float2half2_rn(1024.0f)) + m;
+                continue;
+            }
+#endif
             ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]) + m;
         }
 #else
