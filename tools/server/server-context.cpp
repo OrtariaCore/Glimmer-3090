@@ -45,6 +45,31 @@
 #include <windows.h>
 #endif
 
+#if defined(__linux__) && defined(__GLIBC__)
+#include <cerrno>
+#include <cstring>
+#include <link.h>
+#include <sys/mman.h>
+
+static int lock_server_segments(dl_phdr_info * info, size_t, void *) {
+    for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+        const auto & ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_R) || ph.p_filesz == 0) {
+            continue;
+        }
+
+        // Lock only the file-backed part. CUDA reserves large ranges outside the ELF segments.
+        const void * addr = reinterpret_cast<const void *>(info->dlpi_addr + ph.p_vaddr);
+        if (mlock(addr, ph.p_filesz) != 0) {
+            const int err = errno;
+            SRV_ERR("mlock failed for %s: %s\n", *info->dlpi_name ? info->dlpi_name : "main executable", std::strerror(err));
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
@@ -1817,6 +1842,15 @@ private:
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
+
+#if defined(__linux__) && defined(__GLIBC__)
+        if (common_get_env("LLAMA_SERVER_MLOCK_LIBS") == "1") {
+            if (dl_iterate_phdr(lock_server_segments, nullptr) != 0) {
+                return false;
+            }
+            SRV_INF("%s", "locked executable and loaded libraries in RAM\n");
+        }
+#endif
 
         // propagate new defaults back to caller
         params = params_base;

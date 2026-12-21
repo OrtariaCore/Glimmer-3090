@@ -335,6 +335,10 @@ For boolean options like `--kv-offload`:
 - `LLAMA_ARG_KV_OFFLOAD=true` means enabled, other accepted values are: `1`, `on`, `enabled`
 - `LLAMA_ARG_KV_OFFLOAD=false` means disabled, other accepted values are: `0`, `off`, `disabled`
 
+On Linux with glibc, set `LLAMA_SERVER_MLOCK_LIBS=1` to lock the readable file-backed segments of the executable and loaded libraries in RAM each time the model loads. The pages stay locked while mapped, including during server sleep. This can reduce major page faults when a request first uses a backend kernel. The server fails to start if the lock fails. Check the locked memory limit with `ulimit -l` and allow space for backend libraries as well as any locked weights.
+
+This setting does not cover libraries loaded later or slot files. To avoid disk reads during slot restoration, copy the required files to a private tmpfs directory before warmup and set `--slot-save-path` to that directory. Include the copies in the RAM budget and disable swap for the workload.
+
 Example usage of docker compose with environment variables:
 
 ```yml
