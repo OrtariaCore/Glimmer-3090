@@ -10,6 +10,12 @@
 #include "fattn.cuh"
 
 #include <cstdlib>
+#include <cstring>
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cub/block/block_radix_sort.cuh>
+#include <mma.h>
+#endif
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_q4_1, half2> :
@@ -1235,9 +1241,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+static void ggml_cuda_flash_attn_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, best_fattn_kernel kernel) {
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -1259,6 +1264,184 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Rank pages with the first query of each tile. Always keep the prefix and the recent window.
+static __global__ void glimmer_score(const float * q, const char * k, int sq, unsigned * scores) {
+#if __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    const int page = blockIdx.x;
+    if (page < 4 || page >= (int) gridDim.x - 32) {
+        if (!threadIdx.x) {
+            scores[page] = 0xffff0000u | page;
+        }
+        return;
+    }
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    __shared__ __align__(32) half qs[16][136];
+    __shared__ __align__(32) half ks[8][16][136];
+    float best = -INFINITY;
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = i*2 + threadIdx.x/128;
+            qs[r][threadIdx.x%128] = q[(h*16 + r)*sq + threadIdx.x%128];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = i*2 + lane/16;
+            const int c = lane%16*8;
+            const char * row = k + (page*128 + warp*16 + r)*160 + h*80;
+            dequantize_V_q4_1<half, 4, true>(row, &ks[warp][r][c], c);
+            dequantize_V_q4_1<half, 4, true>(row, &ks[warp][r][c+4], c+4);
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int c = 0; c < 128; c += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+            wmma::load_matrix_sync(a, &ks[warp][0][c], 136);
+            wmma::load_matrix_sync(b, &qs[0][c], 136);
+            wmma::mma_sync(acc, a, b, acc);
+        }
+        for (int i = 0; i < acc.num_elements; ++i) {
+            best = fmaxf(best, acc.x[i]);
+        }
+        __syncthreads();
+    }
+    for (int s = 16; s; s /= 2) {
+        best = fmaxf(best, __shfl_down_sync(0xffffffff, best, s));
+    }
+    __shared__ float partial[8];
+    if (!lane) {
+        partial[warp] = best;
+    }
+    __syncthreads();
+    if (!threadIdx.x) {
+        for (int i = 1; i < 8; ++i) {
+            best = fmaxf(best, partial[i]);
+        }
+        // Sort by score, then by page number.
+        unsigned key = __half_as_ushort(__float2half(best));
+        key ^= (key & 32768) ? 65535 : 32768;
+        scores[page] = (key << 16) | page;
+    }
+#endif
+}
+
+static __global__ void glimmer_select(unsigned * scores, int pages, int keep) {
+    using sort = cub::BlockRadixSort<unsigned, 512, 16>;
+    __shared__ typename sort::TempStorage tmp;
+    unsigned keys[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int p = i*512 + threadIdx.x;
+        keys[i] = p >= pages ? 0 : scores[p];
+    }
+    sort(tmp).SortDescendingBlockedToStriped(keys);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int p = i*512 + threadIdx.x;
+        if (p < keep) {
+            scores[p] = keys[i] & 65535;
+        }
+    }
+}
+
+static __global__ void glimmer_gather(const unsigned * pages, const int4 * k, const int4 * v, int4 * dst, int n) {
+    int i = blockIdx.x*256 + threadIdx.x;
+    // Each row has two Q4_1 heads of 80 bytes each.
+    int row = pages[i/1280]*128 + i%1280/10;
+    dst[i] = k[row*10 + i%10];
+    dst[i + n*10] = v[row*10 + i%10];
+}
+
+static __global__ void glimmer_mask(const unsigned * pages, const half * src, half * dst, int stride, int n) {
+    int i = blockIdx.x*256 + threadIdx.x;
+    dst[blockIdx.y*n + i] = src[blockIdx.y*stride + pages[i/128]*128 + i%128];
+}
+
+static bool glimmer_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst, best_fattn_kernel kernel) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_CUDA_GLIMMER_FAST");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X ||
+            ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_AMPERE_GA10X) < GGML_CUDA_CC_VOLTA ||
+            (kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_MMA_Q4_1)) {
+        return false;
+    }
+
+    constexpr int n = 65536;
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+    const int tile = q->ne[1] < 32 ? q->ne[1] : 32;
+    if (tile == 0 || k->type != GGML_TYPE_Q4_1 || v->type != k->type || k->ne[1] <= n || k->ne[1] > 1048576 ||
+            k->ne[1]%128 || k->ne[0] != 128 || k->ne[2] != 2 || k->ne[3] != 1 || !ggml_are_same_shape(k, v) ||
+            k->nb[1] != 160 || v->nb[1] != 160 || k->nb[2] != 80 || v->nb[2] != 80 ||
+            q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1]%tile || q->ne[1] > 2048 ||
+            q->ne[2] != 32 || q->ne[3] != 1 || !m || m->type != GGML_TYPE_F16 || !ggml_is_contiguous(m) ||
+            m->ne[0] != k->ne[1] || m->ne[1] != q->ne[1] || m->ne[2] != 1 || m->ne[3] != 1 ||
+            dst->src[4] || dst->src[5] || dst->src[6] || !k->view_src || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    // Keep the first ten global layers dense.
+    const char * name = k->view_src->name;
+    if (strcmp(name, "cache_k_l43") && strcmp(name, "cache_k_l47") && strcmp(name, "cache_k_l51")) {
+        return false;
+    }
+
+    const int count = k->ne[1]/128;
+    ggml_cuda_pool_alloc<unsigned> pages(ctx.pool(), count);
+    ggml_cuda_pool_alloc<int4> kv(ctx.pool(), n*20);
+    ggml_cuda_pool_alloc<half> mask(ctx.pool(), n*tile);
+    cudaStream_t stream = ctx.stream();
+
+    ggml_tensor qt = *q, kt = *k, vt = *v, mt = *m, out = *dst;
+    qt.ne[1] = mt.ne[1] = out.ne[2] = tile;
+    out.nb[3] = tile*out.nb[2];
+    kt.data = kv.ptr;
+    vt.data = kv.ptr + n*10;
+    kt.ne[1] = vt.ne[1] = mt.ne[0] = n;
+    kt.nb[3] = vt.nb[3] = n*160;
+    mt.data = mask.ptr;
+    mt.nb[1] = n*sizeof(half);
+    mt.nb[2] = mt.nb[3] = mt.nb[1]*tile;
+    out.src[0] = &qt;
+    out.src[1] = &kt;
+    out.src[2] = &vt;
+    out.src[3] = &mt;
+
+    // The F16 conversion uses space after each output tile. Write tiles in order.
+    for (int i = 0; i < q->ne[1]; i += tile) {
+        qt.data = (char *) q->data + i*q->nb[1];
+        out.data = (char *) dst->data + i*dst->nb[2];
+        glimmer_score<<<count, 256, 0, stream>>>((const float *) qt.data, (const char *) k->data, q->nb[2]/sizeof(float), pages.ptr);
+        glimmer_select<<<1, 512, 0, stream>>>(pages.ptr, count, n/128);
+        glimmer_gather<<<n*10/256, 256, 0, stream>>>(pages.ptr, (const int4 *) k->data, (const int4 *) v->data, kv.ptr, n);
+        glimmer_mask<<<dim3(n/256, tile), 256, 0, stream>>>(pages.ptr, (const half *) m->data + i*m->ne[0], mask.ptr, m->ne[0], n);
+        ggml_cuda_flash_attn_dispatch(ctx, &out, kernel);
+    }
+    return true;
+}
+#endif
+
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_set_device(ctx.device);
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (glimmer_sparse(ctx, dst, kernel)) {
+        return;
+    }
+#endif
+    ggml_cuda_flash_attn_dispatch(ctx, dst, kernel);
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

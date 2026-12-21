@@ -48,3 +48,11 @@ Result:
 | -t 1 -ngl 2000000 | 5.5 |
 | -t 7 -ngl 2000000 | 8.7 |
 | -t 4 -ngl 2000000 | 9.1 |
+
+## Experimental long-context fast profile for Muse Glimmer 1.5
+
+Set `GGML_CUDA_GLIMMER_FAST=1` before starting the process to enable lossy page selection on CUDA sm_86 with Flash Attention and Q4_1 keys and values. Leave it unset for dense attention. Use this profile only for a single contiguous sequence without context shifts. The backend checks the cache names and shapes, so enable it only for this model.
+
+Above 65536 cache rows, global layers 43, 47 and 51 score pages of 128 keys against the first query of each group of up to 32 queries. They retain 512 pages including the first four and last 32. The remaining layers keep their usual attention. Batches above 32 queries must be multiples of 32 and at most 2048 queries. Unsupported layouts use dense attention.
+
+The full cache stays resident. Page selection can change retrieval, token probabilities and speculative acceptance. Check accuracy and throughput on your workload before enabling it.
