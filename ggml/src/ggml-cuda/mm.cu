@@ -449,6 +449,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+    if (ggml_cuda_should_use_g256(src0, src1, nullptr, dst, ggml_cuda_info().devices[ctx.device].cc)) {
+        ggml_cuda_mul_mat_g256(ctx, src0, src1, dst);
+        return false;
+    }
+
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.

@@ -3852,6 +3852,26 @@ struct test_mul_mat_fusion : public test_case {
     }
 };
 
+// gate and up with constant block scales
+struct test_mul_mat_fusion_constant_scales : public test_mul_mat_fusion {
+    test_mul_mat_fusion_constant_scales(ggml_glu_op op, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat_fusion(GGML_TYPE_Q4_K, op, m, n, k, false, 1, 1, false, false, true, false, { 1, 1 }) {}
+
+    std::string vars() override {
+        return test_mul_mat_fusion::vars() + ",constant_scales=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q4_K) {
+                init_tensor_q4_k_constant_scales(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Fused gate/up/GLU with GGML_PREC_Q8 on src1, e.g. a W4A16 NVFP4 checkpoint (W4A8, see test_mul_mat_w4a8)
 struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -4630,6 +4650,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t rows : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
+    }
+
+    // Fused gate/up + GLU with constant block scales (CUDA G256) and with varying scales
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+        for (int64_t n : {64, 128, 200}) {
+            test_cases.emplace_back(new test_mul_mat_fusion_constant_scales(glu_op, n, 2048, 768));
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, glu_op, n, 2048, 768, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
     }
 
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.

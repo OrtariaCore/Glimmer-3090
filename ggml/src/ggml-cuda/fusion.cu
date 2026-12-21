@@ -295,6 +295,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
+    if (up->op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(x_up, y, gate->src[0], glu, cc)) {
+        return true;
+    }
+
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
@@ -2420,7 +2424,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
-                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                if (op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(src0, src1, gate->src[0], glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                    ggml_cuda_mul_mat_g256(*cuda_ctx, src0, src1, glu, &fusion_data);
+                } else {
+                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                }
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;

@@ -1109,6 +1109,38 @@ double test_case::max_nmse_err(ggml_backend_t backend) {
     return max_nmse_err();
 }
 
+void init_tensor_q4_k_constant_scales(ggml_tensor * tensor) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_Q4_K);
+
+    constexpr size_t block_size = 144; // fp16 d, fp16 dmin, scales[12], qs[128]
+    std::vector<uint8_t> data(ggml_nbytes(tensor));
+    GGML_ASSERT(data.size() % block_size == 0);
+
+    std::default_random_engine gen(std::random_device{}());
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_int_distribution<int> scale(1, 63);
+    std::uniform_real_distribution<float> delta(0.002f, 0.006f);
+
+    for (size_t i = 0; i < data.size(); i += block_size) {
+        uint8_t * block = data.data() + i;
+        const ggml_fp16_t d[2] = { ggml_fp32_to_fp16(delta(gen)), ggml_fp32_to_fp16(5.0f*delta(gen)) };
+        std::memcpy(block, d, sizeof(d));
+
+        const int s = scale(gen);
+        const int m = scale(gen);
+        for (int j = 0; j < 4; ++j) {
+            block[4 +     j] = uint8_t(s | ((s >> 4) << 6));
+            block[4 + 4 + j] = uint8_t(m | ((m >> 4) << 6));
+            block[4 + 8 + j] = uint8_t((s & 0xF) | ((m & 0xF) << 4));
+        }
+        for (size_t j = 16; j < block_size; ++j) {
+            block[j] = uint8_t(byte(gen));
+        }
+    }
+
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+}
+
 void test_case::initialize_tensors(ggml_context * ctx) {
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
         init_tensor_uniform(t);

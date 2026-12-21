@@ -239,6 +239,26 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Q4_K weights with constant block scales
+struct test_mul_mat_constant_scales : public test_mul_mat {
+    test_mul_mat_constant_scales(ggml_type type_b, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(GGML_TYPE_Q4_K, type_b, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",constant_scales=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q4_K) {
+                init_tensor_q4_k_constant_scales(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1088,6 +1108,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
         for (int64_t n : {1, 8}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+        }
+    }
+    // Q4_K matmul with constant block scales (CUDA G256), and the same shapes with varying scales that must not take it
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int64_t n : {64, 97, 256}) {
+            for (int64_t m : {1024, 1031}) {
+                test_cases.emplace_back(new test_mul_mat_constant_scales(type_b, m, n, 768));
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, type_b, m, n, 768, {1, 1}, {1, 1}));
+            }
         }
     }
     // per-tensor weight scale applied by cuBLAS as alpha (strided batched GEMM)
