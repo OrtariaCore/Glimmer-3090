@@ -142,6 +142,8 @@ int main() {
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
+        uint32_t prefix = 0;
+
         // returns the first cell that takes the tokens
         auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
             std::vector<llama_token>    token(n, 1);
@@ -164,13 +166,16 @@ int main() {
 
             const auto sinfo = kv.find_slot(ubatch, false);
             GGML_ASSERT(!sinfo.empty());
-            kv.apply_ubatch(sinfo, ubatch);
+            llama_kv_cache_context ctx(&kv, {sinfo}, {ubatch});
+            GGML_ASSERT(ctx.apply());
+            prefix = ctx.get_causal_prefix(ubatch);
 
             return sinfo.head();
         };
 
-        GGML_ASSERT(add(0, 0, 8) == 0);
-        GGML_ASSERT(add(1, 0, 4) == 8);
+        GGML_ASSERT(add(0, 0, 4) == 0 && prefix == 0);
+        GGML_ASSERT(add(0, 4, 4) == 4 && prefix == 4);
+        GGML_ASSERT(add(1, 0, 4) == 8 && prefix == 0);
 
         // the tail of sequence 0, the other sequence keeps its cells
         GGML_ASSERT(kv.seq_rm(0, 5, -1));
@@ -178,7 +183,7 @@ int main() {
         GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
 
         // the next tokens go to the lowest freed cell
-        GGML_ASSERT(add(0, 5, 2) == 5);
+        GGML_ASSERT(add(0, 5, 2) == 5 && prefix == 0);
 
         // p1 is not part of the range
         GGML_ASSERT(kv.seq_rm(0, -1, 2));
@@ -187,7 +192,7 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 6);
 
         // freed cells are taken in cell order, so a higher position can sit in a lower cell
-        GGML_ASSERT(add(0, 7, 3) == 0);
+        GGML_ASSERT(add(0, 7, 3) == 0 && prefix == 0);
         GGML_ASSERT(kv.seq_rm(0, 6, -1));
         GGML_ASSERT(add(0, 6, 1) == 0);
 

@@ -3219,6 +3219,32 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_causal_prefix(const llama_ubatch & ubatch) const {
+    if (ubatches.empty() || ubatch.n_seqs_unq != 1 || ubatch.is_pos_2d() || ubatch.n_tokens == 0) {
+        return 0;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const auto & cells = kv->get_cells(seq_id);
+    const uint32_t end = cells.used_max_p1();
+    if (end > get_n_kv() || end <= ubatch.n_tokens || end != cells.get_used()) {
+        return 0;
+    }
+
+    const uint32_t prefix = end - ubatch.n_tokens;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id || ubatch.pos[i] != (llama_pos) (prefix + i)) {
+            return 0;
+        }
+    }
+    for (uint32_t i = 0; i < end; ++i) {
+        if (!cells.seq_has(i, seq_id) || cells.pos_get(i) != (llama_pos) i) {
+            return 0;
+        }
+    }
+    return prefix;
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }

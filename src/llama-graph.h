@@ -609,6 +609,9 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
+
+    ggml_tensor * mask_prefix = nullptr;
+    ggml_tensor * mask_tail   = nullptr;
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
