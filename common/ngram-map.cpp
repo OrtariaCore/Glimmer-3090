@@ -2,6 +2,8 @@
 #include "log.h"
 #include "ngram-map.h"
 
+#include <algorithm>
+
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -76,18 +78,24 @@ llama_tokens common_ngram_simple_draft(
 
     size_t match_pos = 0; // we ignore position 0, position 0 == no match
                           // search backwards, but skip the current match (we are currently there)
-    for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
-        bool match = true;
-        for (size_t k = 0; k < pattern.size(); ++k) {
-            if (tokens[j + k] != pattern[k]) {
-                match = false;
+    const size_t last = n_draft_min - 1;
+    for (size_t end = cur_len - n_draft_min - 1; end > 0 && match_pos == 0; ) {
+        const size_t beg = end > 64 ? end - 64 : 0; // the block holds the starts in (beg, end]
+
+        // this loop can be vectorized, and most blocks do not hold the last token of the pattern
+        uint32_t n_hit = 0;
+        for (size_t j = beg + 1; j <= end; ++j) {
+            n_hit += tokens[j + last] == sampled;
+        }
+
+        for (size_t j = end; n_hit > 0 && j > beg; --j) {
+            if (tokens[j + last] == sampled && std::equal(pattern.begin(), pattern.end() - 1, tokens.begin() + j)) {
+                match_pos = j;
                 break;
             }
         }
-        if (match) {
-            match_pos = j;
-            break;
-        }
+
+        end = beg;
     }
     if (match_pos == 0) {
         return draft_tokens;

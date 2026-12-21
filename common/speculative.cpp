@@ -2518,20 +2518,38 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // a rejected draft costs a longer verify and the draft of the next implementation, so the width follows the hits
+    static constexpr uint16_t WIDTH_START = 16;
+    static constexpr uint16_t N_ACC_HIT   = 8;   // fewer accepted tokens is a miss
+    static constexpr uint16_t BACKOFF_MAX = 64;  // in draft calls
+
+    struct seq_state {
+        uint16_t n_draft = 0; // size of the pending draft
+        uint16_t width   = WIDTH_START;
+        uint16_t backoff = 0;
+        uint16_t n_skip  = 0;
+    };
+
+    std::vector<seq_state> states;
+
+    const bool adapt;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
         , params(params.ngram_simple)
         , config(config)
+        , states(n_seq)
+        , adapt(!std::getenv("LLAMA_SPEC_NGRAM_ADAPT") || std::atoi(std::getenv("LLAMA_SPEC_NGRAM_ADAPT")) != 0)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        states[seq_id] = {};
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2548,12 +2566,39 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
+            auto & st = states[seq_id];
+            if (st.n_skip > 0) {
+                st.n_skip--;
+                continue;
+            }
+
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+
+            if (adapt && dp.result->size() > st.width) {
+                dp.result->resize(st.width);
+            }
+            st.n_draft = dp.result->size();
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & st = states[seq_id];
+        if (is_other || !adapt || st.n_draft == 0) {
+            return;
+        }
+
+        if (n_accepted >= st.n_draft) {
+            st.width   = std::min<int>(2*st.width, std::max(WIDTH_START, params.size_m));
+            st.backoff = 0;
+        } else if (n_accepted >= N_ACC_HIT) {
+            st.width   = std::max(WIDTH_START, n_accepted);
+            st.backoff = 0;
+        } else {
+            st.width   = WIDTH_START;
+            st.backoff = std::min<int>(std::max(1, 2*st.backoff), BACKOFF_MAX);
+            st.n_skip  = st.backoff;
+        }
+        st.n_draft = 0;
     }
 };
 
