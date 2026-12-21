@@ -856,6 +856,59 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
 }
 
+bool common_sampler_is_argmax(const struct common_sampler * gsmpl) {
+    const auto & p = gsmpl->params;
+
+    if (gsmpl->grmr || gsmpl->rbudget || p.reasoning_control || p.n_probs > 0 || p.mirostat != 0) {
+        return false;
+    }
+    if (p.temp > 0.0f || p.dynatemp_range > 0.0f) {
+        return false;
+    }
+
+    // covers the user logit bias and the suppressed tokens of the model
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
+        if (std::strcmp(llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i)), "logit-bias") == 0) {
+            return false;
+        }
+    }
+
+    for (const auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p < 1.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability > 0.0f) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+        }
+    }
+
+    return true;
+}
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
 }

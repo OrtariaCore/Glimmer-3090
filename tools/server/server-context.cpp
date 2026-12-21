@@ -463,6 +463,7 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    llama_sampler_ptr smpl_argmax; // backend sampler of a greedy speculative slot
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -1218,6 +1219,8 @@ private:
 
     common_speculative_ptr spec;
 
+    bool spec_argmax = true; // see LLAMA_SERVER_SPEC_ARGMAX
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -1782,6 +1785,15 @@ private:
 
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+            }
+        }
+
+        {
+            const char * LLAMA_SERVER_SPEC_ARGMAX = getenv("LLAMA_SERVER_SPEC_ARGMAX");
+            spec_argmax = LLAMA_SERVER_SPEC_ARGMAX ? atoi(LLAMA_SERVER_SPEC_ARGMAX) != 0 : true;
+
+            if (!spec_argmax) {
+                SRV_WRN("%s", "LLAMA_SERVER_SPEC_ARGMAX = 0, greedy speculative slots sample on the CPU\n");
             }
         }
 
@@ -2373,6 +2385,12 @@ private:
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+            } else if (spec && spec_argmax && task.type != SERVER_TASK_TYPE_TTS && common_sampler_is_argmax(slot.smpl.get())) {
+                // pick the tokens of the draft rows on the backend, so their logits are not copied to the host
+                slot.smpl_argmax.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(slot.smpl_argmax.get(), llama_sampler_init_temp(0.0f));
+                llama_sampler_chain_add(slot.smpl_argmax.get(), llama_sampler_init_greedy());
+                llama_set_sampler(ctx_tgt, slot.id, slot.smpl_argmax.get());
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
