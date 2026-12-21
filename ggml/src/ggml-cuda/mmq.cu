@@ -421,10 +421,20 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
+
+    const ggml_type type = src0->type;
+
+#ifndef GGML_CUDA_FORCE_MMQ
+    // Large batches amortize the FP16 conversion of these dense FFN weights on GA10x.
+    if (cc == GGML_CUDA_CC_AMPERE_GA10X && type == GGML_TYPE_Q4_K && n_experts == 0 && ne11 >= 2048 && ggml_is_matrix(src0) &&
+            ((src0->ne[0] == 6656 && src0->ne[1] == 19968) || (src0->ne[0] == 19968 && src0->ne[1] == 6656))) {
+        return false;
+    }
+#endif
 
     bool mmq_supported;
 
