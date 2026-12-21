@@ -139,7 +139,8 @@ uint64_t ggml_cuda_g256_generation() {
 }
 
 bool ggml_cuda_should_use_g256(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst, const int cc) {
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst,
+        const ggml_prec prec_src1, const int cc) {
     if (!g256_supported(cc) || !g256_weight_candidate(src0) || src0->ne[1] < G256_MIN_ROWS || !g256_weight_uniform(src0)) {
         return false;
     }
@@ -155,8 +156,7 @@ bool ggml_cuda_should_use_g256(
             dst->ne[0] != src0->ne[1]) {
         return false;
     }
-    // the fused matmuls request the same precision, which the caller checks
-    return gate || ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(dst, 1));
+    return ggml_cuda_mmq_prec_src1_supported(prec_src1);
 }
 
 template <bool has_fusion, typename dst_t>

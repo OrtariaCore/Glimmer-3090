@@ -55,9 +55,9 @@ void ggml_cuda_mul_mat_q(
 bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts);
 
 // MMQ variant for Q4_K weights with one scale and min per block, see mmq-g256.cuh.
-// gate: second weight of a fused gate/up/GLU, then dst is the GLU output.
+// gate: second weight of a fused gate/up/GLU, then dst is the GLU output. prec_src1: the src1 precision requested by the MUL_MATs.
 bool ggml_cuda_should_use_g256(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst, int cc);
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst, ggml_prec prec_src1, int cc);
 
 void ggml_cuda_mul_mat_g256(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
