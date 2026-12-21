@@ -9,6 +9,12 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <cstdlib>
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_q4_1, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_1, half2, 4, dequantize_V_q4_1<half, 4>, use_swizzle> {};
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -878,6 +884,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_MMA_Q4_1 = 401,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1051,6 +1058,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
+            static const bool mma_decode = getenv("GGML_CUDA_FATTN_MMA_DECODE") != nullptr;
+            if (mma_decode && cc == GGML_CUDA_CC_AMPERE_GA10X && Q->ne[0] == 128 && gqa_ratio == 16) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
@@ -1065,6 +1076,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     // the vec kernel cases with an indexed bias are selected above
     const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+
+    if (GGML_CUDA_FA_Q4_1_Q4_1 && cc == GGML_CUDA_CC_AMPERE_GA10X && gqa_opt_applies && gqa_ratio == 16 && !bias_indexed &&
+            Q->ne[0] == 128 && V->ne[0] == 128 && K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1 &&
+            Q->ne[1] <= 16 && Q->ne[3] == 1 && !dst->src[4] && ggml_get_op_params_f32(dst, 2) == 0.0f) {
+        return BEST_FATTN_KERNEL_MMA_Q4_1;
+    }
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
@@ -1207,6 +1224,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_MMA_Q4_1:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1224,6 +1242,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_MMA_Q4_1:
+            if constexpr (!GGML_CUDA_FA_Q4_1_Q4_1) {
+                GGML_ABORT("Q4_1 flash attention is disabled");
+            } else if (dst->src[0]->ne[1] == 1) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst);
+            }
             break;
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);

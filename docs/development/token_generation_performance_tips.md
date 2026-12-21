@@ -19,6 +19,16 @@ If you see these lines, then the GPU is being used.
 ## Verifying that the CPU is not oversaturated
 llama accepts a `-t N` (or `--threads N`) parameter. It's extremely important that this parameter is not too large. If your token generation is extremely slow, try setting this number to 1. If this significantly improves your token generation speed, then your CPU is being oversaturated and you need to explicitly set this parameter to the number of the physical CPU cores on your machine (even if you utilize a GPU). If in doubt, start with 1 and double the amount until you hit a performance bottleneck, then scale the number down.
 
+## Processing independent prompts with llama-server
+
+For a single slot with long, independent prompts, compare `-b 2048 -ub 512` with `-b 2048 -ub 1024` at the same context size.
+The larger microbatch can improve prompt throughput, but it needs more device memory for the attention mask and other work buffers.
+
+For models that use context checkpoints, try `-np 1 -b 2048 -ub 1024 --no-cache-prompt --ctx-checkpoints 0` if each request starts from scratch.
+This avoids splitting the end of the prompt to create checkpoints.
+Keep checkpoints enabled if you need to resume from an earlier position in a shared prompt.
+Compare prompt and generation throughput separately and check output quality, since changing batch boundaries can change rounding and token choices.
+
 # Example of runtime flags effect on inference speed benchmark
 These runs were tested on the following machine:
 GPU: A6000 (48GB VRAM)

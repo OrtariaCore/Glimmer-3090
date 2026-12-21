@@ -429,7 +429,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
-          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV, bool use_swizzle = false>
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -485,7 +485,11 @@ struct flash_attn_load_tile_dequant {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
                         }
                     }
-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                    T_dst * dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    if constexpr (use_swizzle) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    }
+                    ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
                 }
             }
         };
@@ -533,6 +537,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return half2{};
     } else if constexpr (type == GGML_TYPE_Q4_0) {
         return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_Q4_1) {
+        return block_q4_1{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
     } else {

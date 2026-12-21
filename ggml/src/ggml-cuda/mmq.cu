@@ -6,6 +6,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -152,7 +153,18 @@ static int ggml_cuda_mmq_get_J_best(
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    int J_max = 128;
+    if (type == GGML_TYPE_Q4_K && !fallback && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols >= 6656) {
+        static const int J_ffn = []() {
+            const char * e = getenv("GGML_CUDA_MMQ_J_FFN");
+            return e ? atoi(e) : 0;
+        }();
+        if (J_ffn >= 8 && J_ffn <= 128 && J_ffn % 8 == 0) {
+            J_max = J_ffn;
+        }
+    }
+
+    for (int J = 8; J <= J_max && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
