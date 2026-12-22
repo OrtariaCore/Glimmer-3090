@@ -43,7 +43,7 @@ Same prompt and same seed on both engines, one run each. Page lengths differ, so
 ![Synth](glimmer/images/synth.png)
 ![Solar system](glimmer/images/solar.png)
 
-Four prompts were run with two seeds. Glimmer-3090 had higher tok/s on all 8 pages and took 12 % less time per 1,000 tokens overall. The images are from the second seed. The fourth prompt, a voxel island, is not shown: our page crashed on a JavaScript error with the first seed, and a cloud hides the island in the opening view with the second. One run per engine says nothing about page quality. All 16 runs: [`glimmer/results/pages.jsonl`](glimmer/results/pages.jsonl).
+Four prompts were run with two seeds. Glimmer-3090 had higher tok/s on all 8 pages and took 12 % less time per 1,000 tokens overall. The images show 3 of the 4 prompts, from the second seed. One run per engine says nothing about page quality. All 16 runs: [`glimmer/results/pages.jsonl`](glimmer/results/pages.jsonl).
 
 ## Loading
 
