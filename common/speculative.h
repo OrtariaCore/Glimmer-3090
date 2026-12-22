@@ -53,6 +53,29 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+struct common_speculative_tree_node {
+    llama_token token;
+    int32_t     parent;   // -1 for child of root, else index in nodes
+    int32_t     depth;    // 1..n_draft (root has depth 0)
+    int32_t     seq_mask; // bitmask of local tree branch sequences (0..7) passing through this node
+};
+
+struct common_speculative_tree {
+    static constexpr int32_t MAX_LEAVES_8SEQ = 8;
+
+    std::vector<common_speculative_tree_node> nodes;
+    int32_t n_leaves = 0;
+
+    void clear() {
+        nodes.clear();
+        n_leaves = 0;
+    }
+
+    bool empty() const {
+        return nodes.empty();
+    }
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -76,6 +99,9 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // optional tree draft output (P11 L2): populated when tree drafting is active (T == 0)
+    common_speculative_tree * result_tree = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -88,6 +114,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// inject only selected rows (e.g. accepted tree path) from the last target decode batch into the draft context;
+// when pad_to > n_rows, pads with dummy positions removed immediately after to keep fixed graph shape
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id         seq_id,
+        const int32_t      * batch_rows,
+        const llama_pos    * positions,
+        int32_t              n_rows,
+        int32_t              pad_to = 0);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

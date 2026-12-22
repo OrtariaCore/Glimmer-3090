@@ -990,10 +990,23 @@ struct llm_graph_params {
                 return false;
             }
 
+            // When every sequence shares the exact same backend sampler (e.g. greedy argmax for tree verification),
+            // build_sampling() maps output rows directly without per-seq routing, so seq_id[i][0] may change freely.
+            bool all_same_sampler = samplers.size() > 1;
+            if (all_same_sampler) {
+                const llama_sampler * first = samplers.begin()->second;
+                for (const auto & entry : samplers) {
+                    if (entry.second != first) {
+                        all_same_sampler = false;
+                        break;
+                    }
+                }
+            }
+
             // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+                if (ubatch.output[i] != other.ubatch.output[i] ||
+                    (!all_same_sampler && ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0])) {
                     return false;
                 }
             }

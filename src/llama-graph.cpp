@@ -4961,6 +4961,77 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
+    // Fast path when every sequence shares the exact same backend sampler (e.g. greedy argmax over a multi-seq tree)
+    // and all output rows fit within one n_outputs_max_per_seq slot: build one shared set of chains over rows 0..n_rows-1
+    // so changing tree branch assignments across cycles never breaks graph reuse.
+    bool all_same_sampler = samplers.size() > 1 && n_rows <= cparams.n_outputs_max_per_seq;
+    if (all_same_sampler) {
+        const llama_sampler * first = samplers.begin()->second;
+        for (const auto & entry : samplers) {
+            if (entry.second != first) {
+                all_same_sampler = false;
+                break;
+            }
+        }
+    }
+
+    if (all_same_sampler) {
+        llama_sampler * sampler = samplers.begin()->second;
+        for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+            const bool     active = i < n_rows;
+            const uint32_t row    = active ? i : 0;
+            const int      i_out  = active ? 1 : 0;
+
+            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+            ggml_format_name(logits_seq, "logits_shared_%u", i);
+
+            struct llama_sampler_data data = {
+                /*.logits       =*/ logits_seq,
+                /*.probs        =*/ nullptr,
+                /*.sampled      =*/ nullptr,
+                /*.candidates   =*/ nullptr,
+            };
+
+            assert(sampler->iface->backend_apply);
+            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            if (data.sampled    != nullptr) { res->t_sampling_all.push_back(data.sampled);    }
+            if (data.probs      != nullptr) { res->t_sampling_all.push_back(data.probs);      }
+            if (data.logits     != nullptr) { res->t_sampling_all.push_back(data.logits);     }
+            if (data.candidates != nullptr) { res->t_sampling_all.push_back(data.candidates); }
+
+            if (data.sampled != nullptr) {
+                if (active) {
+                    res->t_sampled[row] = data.sampled;
+                }
+                outs[1] = data.sampled;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+            if (data.probs != nullptr) {
+                if (active) {
+                    res->t_sampled_probs[row] = data.probs;
+                }
+                outs[1] = data.probs;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+            if (data.logits != nullptr) {
+                if (active) {
+                    res->t_sampled_logits[row] = data.logits;
+                }
+                outs[1] = data.logits;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+            if (data.candidates != nullptr) {
+                if (active) {
+                    res->t_candidates[row] = data.candidates;
+                }
+                outs[1] = data.candidates;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+        }
+        return;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {

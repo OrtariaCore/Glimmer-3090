@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <queue>
 #include <random>
 #include <cinttypes>
 
@@ -208,6 +209,15 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    virtual bool process_rows(
+            llama_seq_id      /*seq_id*/,
+            const int32_t   * /*batch_rows*/,
+            const llama_pos * /*positions*/,
+            int32_t           /*n_rows*/,
+            int32_t           /*pad_to*/) {
+        return true;
+    }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1328,6 +1338,82 @@ public:
         return true;
     }
 
+    bool process_rows(
+            llama_seq_id      seq_id,
+            const int32_t   * batch_rows,
+            const llama_pos * positions,
+            int32_t           n_rows,
+            int32_t           pad_to) override {
+        if (n_rows <= 0) {
+            return true;
+        }
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return true;
+        }
+
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+
+        const int32_t n_ubatch  = (int32_t) llama_n_ubatch(ctx_dft);
+        const int64_t n_ctx_seq = (int64_t) llama_n_ctx_seq(ctx_dft);
+        const bool do_pad = pad_to > n_rows && pad_to <= n_ubatch &&
+            (int64_t) positions[n_rows - 1] + (int64_t) (pad_to - n_rows) < n_ctx_seq;
+        const int32_t n_eff = do_pad ? pad_to : n_rows;
+
+        if (use_dev_features) {
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_eff; ++i) {
+                const int32_t   row = i < n_rows ? batch_rows[i] : batch_rows[n_rows - 1];
+                const llama_pos p   = i < n_rows ? positions[i]  : positions[n_rows - 1] + (i - n_rows + 1);
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_rows=%d, n_eff=%d)\n",
+                        __func__, rc, (int) n_rows, (int) n_eff);
+                return false;
+            }
+            if (do_pad) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, positions[n_rows - 1] + 1, -1);
+            }
+            store_context_features(seq_id, n_rows);
+            return true;
+        }
+
+        features_buf.resize((size_t) n_eff * n_embd_enc);
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+            if (!layer) {
+                GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+            }
+            for (int32_t i = 0; i < n_eff; ++i) {
+                const int32_t row = i < n_rows ? batch_rows[i] : batch_rows[n_rows - 1];
+                float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                const float * src = layer + (size_t) row * n_embd_tgt;
+                std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+            }
+        }
+
+        batch_inject.clear();
+        for (int32_t i = 0; i < n_eff; ++i) {
+            const llama_pos p = i < n_rows ? positions[i] : positions[n_rows - 1] + (i - n_rows + 1);
+            const llama_pos pos_arr[4] = { p, p, p, 0 };
+            batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+        }
+        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+        if (rc != 0) {
+            LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_rows=%d, n_eff=%d)\n",
+                    __func__, rc, (int) n_rows, (int) n_eff);
+            return false;
+        }
+        if (do_pad) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, positions[n_rows - 1] + 1, -1);
+        }
+        store_context_features(seq_id, n_rows);
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1688,6 +1774,7 @@ public:
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
     int32_t lattice_stride = 0;
+    int32_t p11_l2_mode    = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1699,6 +1786,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         const char * env_l1 = std::getenv("LLAMA_P11_L1");
         const bool p11_l1 = env_l1 != nullptr && std::atoi(env_l1) != 0;
+        const char * env_l2 = std::getenv("LLAMA_P11_L2");
+        p11_l2_mode = env_l2 != nullptr ? std::atoi(env_l2) : 0;
         lattice_stride = p11_l1 ? (selector_top_k + selector_top_k * selector_top_k) : n_embd_dec;
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
@@ -1777,6 +1866,99 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
+
+            // L2: 15-node fixed-size tree (greedy T==0 only; disabled when sampling/T>0 or near n_max end)
+            const int32_t n_tree_nodes = n_block_tokens - 1;
+            const bool build_tree = p11_l2_mode > 0 && dp.result_tree != nullptr && !sample &&
+                n_tree_nodes > 0 && (dp.n_max < 0 || dp.n_max >= n_tree_nodes);
+            if (build_tree) {
+                auto & tree = *dp.result_tree;
+                tree.clear();
+                const int32_t top_k      = selector_top_k;
+                const int32_t max_leaves = p11_l2_mode >= 2 ? n_tree_nodes : common_speculative_tree::MAX_LEAVES_8SEQ;
+
+                struct heap_item {
+                    float   score;
+                    int32_t order;
+                    int32_t depth;
+                    int32_t cand_idx;
+                    int32_t parent;
+                    bool operator<(const heap_item & o) const {
+                        if (score != o.score) {
+                            return score < o.score; // max-heap
+                        }
+                        return order > o.order;
+                    }
+                };
+
+                std::vector<float> lp(top_k);
+                auto compute_lp = [&](int32_t pos_idx, int32_t pred_idx) {
+                    const float * row    = lattice + (size_t) (beg + pos_idx) * lattice_stride;
+                    const float * scores = row + top_k + (size_t) pred_idx * top_k;
+                    float mx = scores[0];
+                    for (int32_t k = 1; k < top_k; ++k) {
+                        mx = std::max(mx, scores[k]);
+                    }
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sum += std::exp(scores[k] - mx);
+                    }
+                    const float lse = mx + std::log(sum);
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        lp[k] = scores[k] - lse;
+                    }
+                };
+
+                std::priority_queue<heap_item> pq;
+                compute_lp(1, 0);
+                for (int32_t k = 0; k < top_k; ++k) {
+                    pq.push({ lp[k], k, 1, k, -1 });
+                }
+
+                std::vector<bool> has_child(n_tree_nodes, false);
+                tree.nodes.reserve(n_tree_nodes);
+                int32_t n_leaves = 0;
+                while (!pq.empty() && (int32_t) tree.nodes.size() < n_tree_nodes) {
+                    const heap_item it = pq.top();
+                    pq.pop();
+                    const bool adds_leaf = (it.parent < 0) ? true : has_child[it.parent];
+                    if (adds_leaf && n_leaves >= max_leaves) {
+                        continue;
+                    }
+                    if (adds_leaf) {
+                        ++n_leaves;
+                    }
+                    if (it.parent >= 0) {
+                        has_child[it.parent] = true;
+                    }
+                    const int32_t me = (int32_t) tree.nodes.size();
+                    const float * row = lattice + (size_t) (beg + it.depth) * lattice_stride;
+                    tree.nodes.push_back({ (llama_token) row[it.cand_idx], it.parent, it.depth, 0 });
+                    if (it.depth < n_tree_nodes) {
+                        compute_lp(it.depth + 1, it.cand_idx);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            pq.push({ it.score + lp[k], (me + 1) * top_k + k, it.depth + 1, k, me });
+                        }
+                    }
+                }
+
+                // Assign local branch sequence masks 0..n_leaves-1 (for L2a 8-seq verification)
+                int32_t leaf_seq = 0;
+                for (int32_t i = 0; i < (int32_t) tree.nodes.size(); ++i) {
+                    if (!has_child[i]) {
+                        const int32_t bit = leaf_seq < 30 ? (1 << leaf_seq) : 0;
+                        for (int32_t q = i; q >= 0; q = tree.nodes[q].parent) {
+                            tree.nodes[q].seq_mask |= bit;
+                        }
+                        ++leaf_seq;
+                    }
+                }
+                tree.n_leaves = leaf_seq;
+                if ((int32_t) tree.nodes.size() < params.n_min) {
+                    tree.clear();
+                }
+                continue;
+            }
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -3670,6 +3852,26 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id         seq_id,
+        const int32_t      * batch_rows,
+        const llama_pos    * positions,
+        int32_t              n_rows,
+        int32_t              pad_to) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(seq_id, batch_rows, positions, n_rows, pad_to);
+    }
+
+    return result;
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -3710,10 +3912,18 @@ void common_speculative_draft(common_speculative * spec) {
             }
 
             auto & result = *dp.result;
+            const bool has_tree = dp.result_tree != nullptr && !dp.result_tree->empty();
 
             // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
+            if (dp.drafting && (!result.empty() || has_tree)) {
                 dp.drafting = false;
+
+                if (has_tree) {
+                    spec->impl_last[seq_id] = impl.get();
+                    impl->n_gen_drafts++;
+                    impl->n_gen_tokens += dp.result_tree->nodes.size();
+                    continue;
+                }
 
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
