@@ -70,15 +70,19 @@ struct model {
     ggml_tensor * out_head = nullptr;
     ggml_cgraph * gf_head  = nullptr;
 
-    model(ggml_backend_t backend, const std::vector<float> & x_data) : backend(backend) {
+    // offset: address of w in its buffer
+    model(ggml_backend_t backend, const std::vector<float> & x_data, size_t offset = 0) : backend(backend) {
         ggml_init_params params = { 64*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
 
         ctx_w.reset(ggml_init(params));
         w     = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_K, N_EMBD, N_ROWS);
         inner = ggml_view_2d(ctx_w.get(), w, N_EMBD, 1024, w->nb[1], 1024*w->nb[1]);
         head  = ggml_view_2d(ctx_w.get(), w, N_EMBD, 1024, w->nb[1], 0);
-        buf_w.reset(ggml_backend_alloc_ctx_tensors(ctx_w.get(), backend));
+        buf_w.reset(ggml_backend_alloc_buffer(backend, ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(backend), w) + offset));
         GGML_ASSERT(buf_w);
+        GGML_ASSERT(ggml_backend_tensor_alloc(buf_w.get(), w, (char *) ggml_backend_buffer_get_base(buf_w.get()) + offset) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_view_init(inner) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_view_init(head)  == GGML_STATUS_SUCCESS);
         ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
         ctx_c.reset(ggml_init(params));
@@ -230,6 +234,12 @@ int main() {
     check("new buffer with varying scales");
     reset();
     check("back to constant scales");
+
+    // G256 reads 16 bytes at a time, other kernels only need 4
+    dev.reset();
+    dev = std::make_unique<model>(gpu.get(), x_data, 8);
+    reset();
+    check("constant scales, weight not aligned to 16 bytes");
 
     printf("%d failures\n", n_fail);
     return n_fail == 0 ? 0 : 1;

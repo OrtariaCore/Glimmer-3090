@@ -72,6 +72,7 @@ static bool g256_supported(const int cc) {
 static bool g256_weight_candidate(const ggml_tensor * w) {
     const ggml_backend_buffer_t buf = w->view_src ? w->view_src->buffer : w->buffer;
     return w->type == GGML_TYPE_Q4_K && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) &&
+        (uintptr_t) w->data % 16 == 0 && // the kernel reads uint4
         buf && !ggml_backend_buffer_is_host(buf) && ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
 }
 
