@@ -710,17 +710,16 @@ private:
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
-        GGML_UNUSED(n);
 
-        seq_n_ident[s] -= pos[i] == (llama_pos) i;
+        seq_n_ident[s] -= n == 1 && pos[i] == (llama_pos) i;
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        const bool added = seq_pos[s].insert({ pos[i], i }).second;
 
-        seq_n_ident[s] += pos[i] == (llama_pos) i;
+        seq_n_ident[s] += added && pos[i] == (llama_pos) i;
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

@@ -526,7 +526,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 continue;
             }
 
-            if (cells.seq_has(i, seq_id_src)) {
+            if (cells.seq_has(i, seq_id_src) && !cells.seq_has(i, seq_id_dst)) {
                 cells.seq_add(i, seq_id_dst);
             }
         }

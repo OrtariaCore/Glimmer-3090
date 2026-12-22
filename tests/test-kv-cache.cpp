@@ -294,6 +294,49 @@ int main() {
         GGML_ASSERT(prefix == 4);
         add(0, 4, 2);
         GGML_ASSERT(prefix == -1);
+
+        // a repeated copy must not hide the cells that the sequence does not have
+        kv.clear(false);
+        add(0, 0, 6);
+        kv.seq_cp(0, 1, 3, -1);
+        kv.seq_cp(0, 1, 3, -1);
+        add(1, 6, 1);
+        GGML_ASSERT(prefix == -1);
+
+        // overlapping copies that cover all the cells
+        kv.clear(false);
+        add(0, 0, 6);
+        kv.seq_cp(0, 1, 0, 4);
+        kv.seq_cp(0, 1, 2, -1);
+        add(1, 6, 1);
+        GGML_ASSERT(prefix == 6);
+        GGML_ASSERT(kv.seq_rm(1, 4, -1));
+        add(1, 4, 1);
+        GGML_ASSERT(prefix == -1);
+
+        // random overlapping copies and removals against a full scan
+        std::mt19937 rng(7);
+        for (int iter = 0; iter < 20000; ++iter) {
+            const llama_seq_id s  = rng() % 2;
+            const llama_pos    p0 = (int) (rng() % 9) - 1;
+            const llama_pos    p1 = (int) (rng() % 9) - 1;
+            if (iter % 16 == 0) {
+                kv.clear(false);
+                add(s, 0, 4 + rng() % 4);
+            } else if (rng() % 3 == 0) {
+                GGML_ASSERT(kv.seq_rm(s, p0, p1));
+            } else {
+                kv.seq_cp(s, 1 - s, p0, p1);
+            }
+            const auto & cells = kv.get_cells(0);
+            for (llama_seq_id q = 0; q < 2; ++q) {
+                uint32_t len = 0;
+                while (len < cells.size() && !cells.is_empty(len) && cells.seq_has(len, q) && cells.pos_get(len) == (llama_pos) len) {
+                    len++;
+                }
+                GGML_ASSERT(cells.seq_is_prefix(q) == (len == cells.get_used()));
+            }
+        }
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
