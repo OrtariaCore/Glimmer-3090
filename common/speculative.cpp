@@ -1775,6 +1775,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     int32_t selector_top_k = 0;
     int32_t lattice_stride = 0;
     int32_t p11_l2_mode    = 0;
+    bool    p11_l3         = false;
+    float   p11_l3_tau     = 1.0f;
+    float   p11_l3_td      = 0.0f;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1788,6 +1791,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         const bool p11_l1 = env_l1 != nullptr && std::atoi(env_l1) != 0;
         const char * env_l2 = std::getenv("LLAMA_P11_L2");
         p11_l2_mode = env_l2 != nullptr ? std::atoi(env_l2) : 0;
+        const char * env_l3 = std::getenv("LLAMA_P11_L3");
+        p11_l3 = env_l3 != nullptr && std::atoi(env_l3) != 0;
+        if (p11_l3) {
+            const char * env_tau = std::getenv("LLAMA_P11_L3_TAU");
+            const char * env_td  = std::getenv("LLAMA_P11_L3_TD");
+            p11_l3_tau = env_tau != nullptr ? (float) std::atof(env_tau) : 1.60f;
+            p11_l3_td  = env_td  != nullptr ? (float) std::atof(env_td)  : 0.03f;
+            LOG_INF("%s: LLAMA_P11_L3 enabled (tau=%.3f, td=%.3f)\n", __func__, p11_l3_tau, p11_l3_td);
+        }
         lattice_stride = p11_l1 ? (selector_top_k + selector_top_k * selector_top_k) : n_embd_dec;
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
@@ -1895,17 +1907,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 auto compute_lp = [&](int32_t pos_idx, int32_t pred_idx) {
                     const float * row    = lattice + (size_t) (beg + pos_idx) * lattice_stride;
                     const float * scores = row + top_k + (size_t) pred_idx * top_k;
-                    float mx = scores[0];
+                    const float   t      = p11_l3 ? std::max(0.05f, p11_l3_tau + p11_l3_td * (float) (pos_idx - 1)) : 1.0f;
+                    const float   inv_t  = 1.0f / t;
+                    float mx = scores[0] * inv_t;
                     for (int32_t k = 1; k < top_k; ++k) {
-                        mx = std::max(mx, scores[k]);
+                        mx = std::max(mx, scores[k] * inv_t);
                     }
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        sum += std::exp(scores[k] - mx);
+                        sum += std::exp(scores[k] * inv_t - mx);
                     }
                     const float lse = mx + std::log(sum);
                     for (int32_t k = 0; k < top_k; ++k) {
-                        lp[k] = scores[k] - lse;
+                        lp[k] = scores[k] * inv_t - lse;
                     }
                 };
 
