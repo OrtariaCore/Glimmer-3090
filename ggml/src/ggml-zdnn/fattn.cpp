@@ -16,6 +16,10 @@ bool ggml_zdnn_supports_flash_attn_ext(const ggml_backend_zdnn_device_context * 
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
 
+    if (ggml_flash_attn_ext_has_causal_mask(op)) {
+        return false;
+    }
+
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) op->op_params + 1, sizeof(float));

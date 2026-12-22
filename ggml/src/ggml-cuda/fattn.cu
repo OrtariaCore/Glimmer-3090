@@ -382,7 +382,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     // the sparse tile variants are compiled without logit softcap, see ggml_cuda_flash_attn_ext_tile_may_use_sparse
-    if (!mask || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
+    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
         mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
@@ -486,7 +486,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        mask != nullptr && mask->type == GGML_TYPE_F16 && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
@@ -551,7 +551,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
         !ggml_flash_attn_ext_bias_is_indexed(dst);
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || t->type == GGML_TYPE_I32) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -911,7 +911,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -944,7 +944,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || t->type == GGML_TYPE_I32) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -1201,6 +1201,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// opt-in page selection of the late Glimmer layers, it needs the dense mask
+static bool glimmer_fast_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_CUDA_GLIMMER_FAST");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_select_fattn_kernel(device, dst);
+    if (!ggml_flash_attn_ext_has_causal_mask(dst)) {
+        return kernel;
+    }
+
+    // only the Turing MMA kernel with GQA has the causal mask, the other cases need the dense mask
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const bool mma = kernel == BEST_FATTN_KERNEL_MMA_F16 || kernel == BEST_FATTN_KERNEL_MMA_Q4_1;
+    if (!mma || !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || dst->src[5] || glimmer_fast_enabled() ||
+            ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 1) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    return kernel;
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1366,11 +1391,7 @@ static __global__ void glimmer_mask(const unsigned * pages, const half * src, ha
 }
 
 static bool glimmer_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst, best_fattn_kernel kernel) {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_CUDA_GLIMMER_FAST");
-        return value && strcmp(value, "1") == 0;
-    }();
-    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X ||
+    if (!glimmer_fast_enabled() || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X ||
             ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_AMPERE_GA10X) < GGML_CUDA_CC_VOLTA ||
             (kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_MMA_Q4_1)) {
         return false;

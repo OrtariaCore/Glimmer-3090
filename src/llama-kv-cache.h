@@ -431,7 +431,11 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
-    uint32_t get_causal_prefix(const llama_ubatch & ubatch) const;
+    // true if there are no ubatches, e.g. for the context that only sizes the compute buffers
+    bool is_reserve() const;
+
+    // n_past if the used cells hold positions 0 .. n_past + n_tokens - 1 of one sequence and the ubatch is at the end, else -1
+    int32_t get_causal_prefix(const llama_ubatch & ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
