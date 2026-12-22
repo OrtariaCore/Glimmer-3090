@@ -66,7 +66,7 @@ static __global__ void fa8_prepare(const char * __restrict__ src, uint32_t * __r
         for (int o = 16; o; o >>= 1) {
             a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
         }
-        const float s = a > 0.0f ? a/127.0f : 1.0f, inv = a > 0.0f ? 127.0f/a : 0.0f;
+        const float s = a/127.0f, inv = a > 0.0f ? 127.0f/a : 0.0f;
         uint32_t p = 0;
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -175,8 +175,9 @@ __launch_bounds__(FA8_WARPS*32, 8/FA8_WARPS) static __global__ void fa8_attentio
         }
         m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFF, m, 1));
         m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFF, m, 2));
-        const float inv = m > 0.0f ? 127.0f/m : 0.0f;
-        sq[a] = m > 0.0f ? m/127.0f : 1.0f; // not 0, it also multiplies the score of the masked keys
+        const bool ok = m > 1e-30f;
+        const float inv = ok ? 127.0f/m : 0.0f;
+        sq[a] = ok ? m/127.0f : 1.0f; // not 0, it also multiplies the -INFINITY of the masked keys
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int v0 = __float2int_rn(x[i].x*inv), v1 = __float2int_rn(x[i].y*inv), v2 = __float2int_rn(x[i].z*inv), v3 = __float2int_rn(x[i].w*inv);
@@ -229,7 +230,7 @@ __launch_bounds__(FA8_WARPS*32, 8/FA8_WARPS) static __global__ void fa8_attentio
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (t*T + 16*h + 4*c + i >= nv) {
-                        y[0][h][i] = y[1][h][i] = -1e30f;
+                        y[0][h][i] = y[1][h][i] = -INFINITY;
                     }
                 }
             }
@@ -413,6 +414,10 @@ bool ggml_cuda_flash_attn_ext_int8_supported(const int cc, const ggml_tensor * d
     }
     if (Q->type != GGML_TYPE_F32 || Q->ne[0] != 128 || Q->ne[1] < min_cols || Q->ne[1] > 8192 || Q->ne[2] != 32 || Q->ne[3] != 1 ||
             Q->nb[0] != sizeof(float) || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    // the kernels read Q as float4 and K/V as 32 bit words, the buffers are aligned
+    if (Q->view_offs % 16 != 0 || K->view_offs % 4 != 0 || V->view_offs % 4 != 0) {
         return false;
     }
     for (const ggml_tensor * t : {K, V}) {
