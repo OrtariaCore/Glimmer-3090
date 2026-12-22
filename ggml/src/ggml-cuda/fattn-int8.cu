@@ -363,8 +363,9 @@ static int fa8_env(const char * name, const int def) {
 }
 
 // more splits give a better load balance over the SMs, a few tiles per split are enough
+// at most 4096 rows, so that a smaller batch does not need a larger buffer than a full one
 static int fa8_nsplit(const int64_t n_kv, const int64_t nq) {
-    return (int) std::max<int64_t>(1, std::min<int64_t>((4096 + nq - 1)/nq, n_kv/(16*FA8_TILE)));
+    return (int) std::max<int64_t>(1, std::min<int64_t>(4096/nq, n_kv/(16*FA8_TILE)));
 }
 
 struct fa8_buffers {

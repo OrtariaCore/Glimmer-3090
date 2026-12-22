@@ -1651,6 +1651,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 1025));
     test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 19969));
+    for (int nb : {513, 1023, 1025, 1536, 2047}) { // not a divisor of 4096
+        test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 8192, nb, 8192 - nb));
+    }
     for (const char * values : {"v_zero", "v_zero_tile", "v_scales", "q_tiny", "q_zero", "q_shifted", "kv_shifted"}) {
         for (int n_past : {0, 3800}) {
             test_cases.emplace_back(new test_flash_attn_ext_causal_values(values, 257, n_past));
