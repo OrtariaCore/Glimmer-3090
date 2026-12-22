@@ -291,7 +291,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t active_sched = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -300,7 +300,8 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(const llama_ubatch * ubatch = nullptr);
+    bool               use_inject_arena(const llama_ubatch * ubatch) const;
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -428,6 +429,9 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_ptr sched_inject;
+    ggml_backend_sched_t   sched_last = nullptr;
+    bool p11_l1 = false;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -485,11 +489,12 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give batches with and without outputs (and DFlash injection batches) distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, 3> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+    llm_graph_result * gf_res_prev_active   = nullptr;
+    llm_graph_result * gf_res_inject_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

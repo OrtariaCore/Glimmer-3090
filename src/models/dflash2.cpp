@@ -2,6 +2,17 @@
 
 #include "llama-impl.h"
 
+#include <cstdlib>
+#include <cstring>
+
+static bool dflash2_p11_l1_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_P11_L1");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -76,6 +87,17 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+
+    if (dflash2_p11_l1_enabled() &&
+            hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(base)) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[4] = { (int32_t) side, (int32_t) block_size, (int32_t) kernel_size, (int32_t) group_size };
+        std::memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        return res;
+    }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
@@ -143,6 +165,35 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+
+    if (dflash2_p11_l1_enabled() &&
+            model.dflash_selector_prev && model.dflash_selector_next &&
+            model.dflash_selector_prev->type == model.dflash_selector_next->type &&
+            (model.dflash_selector_prev->type == GGML_TYPE_BF16 ||
+             model.dflash_selector_prev->type == GGML_TYPE_F16  ||
+             model.dflash_selector_prev->type == GGML_TYPE_F32)) {
+        if (!ggml_is_contiguous(candidates)) {
+            candidates = ggml_cont(ctx0, candidates);
+        }
+        if (!ggml_is_contiguous(unary)) {
+            unary = ggml_cont(ctx0, unary);
+        }
+        if (!ggml_is_contiguous(gate)) {
+            gate = ggml_cont(ctx0, gate);
+        }
+        const float softcap = (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f)
+            ? hparams.f_final_logit_softcapping : 0.0f;
+        ggml_tensor * args[] = { candidates, unary, gate, model.dflash_selector_prev, model.dflash_selector_next, tokens };
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, row_used, block_size * n_blocks, 1, 1, args, 6,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_selector"));
+        int32_t params[4] = { (int32_t) tokens_per_block, (int32_t) block_size, (int32_t) n_blocks, 0 };
+        std::memcpy(&params[3], &softcap, sizeof(float));
+        std::memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return;
+    }
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.

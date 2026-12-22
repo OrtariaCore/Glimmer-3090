@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "dflash2-ops.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
@@ -1092,8 +1093,10 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_saxpy",            ggml_cuda_internal_saxpy_supported,            ggml_cuda_internal_saxpy            },
+    { "ggml_internal_top_k_rows",       ggml_cuda_internal_top_k_rows_supported,       ggml_cuda_op_top_k_rows             },
+    { "ggml_internal_dflash2_conv",     ggml_cuda_internal_dflash2_conv_supported,     ggml_cuda_internal_dflash2_conv     },
+    { "ggml_internal_dflash2_selector", ggml_cuda_internal_dflash2_selector_supported, ggml_cuda_internal_dflash2_selector },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
