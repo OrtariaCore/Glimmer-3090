@@ -8,11 +8,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <future>
+#include <mutex>
 #include <regex>
+#include <thread>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -1734,6 +1741,185 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+static size_t llama_get_load_threads() {
+    const unsigned int hw = std::thread::hardware_concurrency();
+    size_t n_threads = std::max<size_t>(1, std::min<size_t>(4, static_cast<size_t>(hw / 2)));
+
+    if (const char * env = std::getenv("LLAMA_LOAD_THREADS")) {
+        char * end = nullptr;
+        errno = 0;
+        const long val = std::strtol(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0') {
+            if (val <= 1) {
+                n_threads = 1;
+            } else {
+                n_threads = std::min<size_t>(n_threads, static_cast<size_t>(val));
+            }
+        }
+    }
+
+    return n_threads;
+}
+
+namespace {
+
+struct async_upload_ctx {
+    ggml_backend_t backend = nullptr;
+    ggml_backend_buffer_type_t target_buft = nullptr;
+    std::vector<ggml_backend_buffer_t> host_buffers;
+    std::vector<ggml_backend_event_t> events;
+    std::vector<void *> host_ptrs;
+    std::vector<bool> event_recorded;
+
+    bool init(const std::vector<ggml_backend_buffer_t> & bufs, size_t n_buffers, size_t buffer_size,
+              bool require_pinned, const char * func) {
+        reset();
+        auto * buf = bufs.empty() ? nullptr : bufs[0];
+        if (!buf) {
+            LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
+            return false;
+        }
+
+        auto * buft = ggml_backend_buffer_get_type(buf);
+        auto * dev = ggml_backend_buft_get_device(buft);
+        if (!dev) {
+            LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
+                ggml_backend_buft_name(buft));
+            return false;
+        }
+
+        if (buft != ggml_backend_dev_buffer_type(dev)) {
+            LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
+                ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
+            LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
+                ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
+            LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
+                ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        host_buffers.reserve(n_buffers);
+        host_ptrs.reserve(n_buffers);
+        events.reserve(n_buffers);
+        event_recorded.reserve(n_buffers);
+
+        for (size_t idx = 0; idx < n_buffers; ++idx) {
+            auto * hbuf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            if (!hbuf) {
+                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
+                    ggml_backend_dev_name(dev));
+                reset();
+                return false;
+            }
+            if (require_pinned && ggml_backend_buffer_get_type(hbuf) != host_buft) {
+                LLAMA_LOG_DEBUG("%s: host buffer allocation fell back to pageable memory for device %s\n", func,
+                    ggml_backend_dev_name(dev));
+                ggml_backend_buffer_free(hbuf);
+                reset();
+                return false;
+            }
+
+            host_buffers.emplace_back(hbuf);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(hbuf));
+
+            auto * event = ggml_backend_event_new(dev);
+            if (!event) {
+                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
+                    ggml_backend_dev_name(dev));
+                reset();
+                return false;
+            }
+
+            events.emplace_back(event);
+            event_recorded.emplace_back(false);
+        }
+
+        backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
+                ggml_backend_dev_name(dev));
+            reset();
+            return false;
+        }
+
+        target_buft = buft;
+        return true;
+    }
+
+    void reset() {
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i]) {
+                if (i < event_recorded.size() && event_recorded[i]) {
+                    ggml_backend_event_synchronize(events[i]);
+                }
+                ggml_backend_event_free(events[i]);
+            }
+        }
+        events.clear();
+        event_recorded.clear();
+        for (auto * buf : host_buffers) {
+            ggml_backend_buffer_free(buf);
+        }
+        host_buffers.clear();
+        host_ptrs.clear();
+        if (backend) {
+            ggml_backend_free(backend);
+            backend = nullptr;
+        }
+        target_buft = nullptr;
+    }
+
+    ~async_upload_ctx() {
+        reset();
+    }
+};
+
+struct load_chunk {
+    ggml_tensor * tensor;
+    uint16_t      file_idx;
+    size_t        file_offs;
+    size_t        tensor_offs;
+    size_t        data_size;
+};
+
+struct worker_pool_guard {
+    std::mutex & mtx;
+    std::condition_variable & cv;
+    bool & stop;
+    std::vector<std::thread> workers;
+
+    void stop_and_join() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        workers.clear();
+    }
+
+    ~worker_pool_guard() {
+        stop_and_join();
+    }
+};
+
+} // namespace
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1750,107 +1936,420 @@ bool llama_model_loader::load_all_data(
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
-    constexpr size_t n_buffers = 4;
-
     size_t alignment = 1;
     for (const auto & file : files) {
         alignment = std::max(file->read_alignment(), alignment);
-    }
-
-    // Buffer size: balance between memory usage and I/O efficiency
-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
-
-    std::vector<ggml_backend_buffer_t> host_buffers;
-    std::vector<ggml_backend_event_t> events;
-    std::vector<void *> host_ptrs;
-    size_t buffer_idx = 0; // buffer to use for async loads
-    ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
-            return nullptr;
-        }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
-        auto * buf = bufs.empty() ? nullptr : bufs[0];
-        if (!buf) {
-            LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
-            return nullptr;
-        }
-
-        auto * buft = ggml_backend_buffer_get_type(buf);
-        auto * dev = ggml_backend_buft_get_device(buft);
-        if (!dev) {
-            LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
-                ggml_backend_buft_name(buft));
-            return nullptr;
-        }
-
-        if (buft != ggml_backend_dev_buffer_type(dev)) {
-            LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
-                ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
-            LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
-        if (!host_buft) {
-            LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        // If the backend is supported, create pinned memory buffers and events for synchronisation.
-        for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
-
-            if (!buf) {
-                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
-
-            auto * event = ggml_backend_event_new(dev);
-            if (!event) {
-                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
-            events.emplace_back(event);
-        }
-
-        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        if (!backend) {
-            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        return backend;
-    }(__func__);
-
-    if (upload_backend) {
-        LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
-            ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
-            ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
-            ggml_backend_name(upload_backend));
     }
 
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);
     }
+
+    const size_t n_load_threads = use_mmap ? 1 : llama_get_load_threads();
+    std::vector<ggml_tensor *> fallback_tensors;
+
+    if (n_load_threads > 1) {
+        std::vector<ggml_tensor *> dev_tensors;
+        std::vector<ggml_tensor *> host_tensors;
+        for (ggml_tensor * cur : tensors) {
+            if (get_weight(ggml_get_name(cur)) == nullptr) {
+                continue;
+            }
+            if (lazy.has(cur)) {
+                fallback_tensors.push_back(cur);
+            } else if (cur->buffer && !ggml_backend_buffer_is_host(cur->buffer)) {
+                dev_tensors.push_back(cur);
+            } else {
+                host_tensors.push_back(cur);
+            }
+        }
+
+        auto sort_by_file_order = [this](std::vector<ggml_tensor *> & list) {
+            std::stable_sort(list.begin(), list.end(), [this](const ggml_tensor * a, const ggml_tensor * b) {
+                const auto * wa = get_weight(ggml_get_name(a));
+                const auto * wb = get_weight(ggml_get_name(b));
+                if (wa->idx != wb->idx) {
+                    return wa->idx < wb->idx;
+                }
+                return wa->offs < wb->offs;
+            });
+        };
+
+        if (!dev_tensors.empty()) {
+            sort_by_file_order(dev_tensors);
+
+            constexpr size_t max_pinned_bytes  = 256 * MiB;
+            // keep buffered staging buffers small enough to stay hot in L3 cache; use larger chunks for O_DIRECT
+            const size_t target_chunk_size     = alignment > 1 ? 16 * MiB : 2 * MiB;
+            const size_t max_n_buffers = 2 * n_load_threads;
+
+            size_t max_tensor_bytes = 0;
+            for (const ggml_tensor * cur : dev_tensors) {
+                max_tensor_bytes = std::max(max_tensor_bytes, ggml_nbytes(cur));
+            }
+
+            const size_t pad_overhead = alignment > 1 ? 2 * alignment : 0;
+            const size_t max_per_buf  = max_pinned_bytes / max_n_buffers;
+            size_t buf_alloc_size = std::min<size_t>(target_chunk_size + pad_overhead, max_per_buf);
+            if (max_tensor_bytes > 0) {
+                const size_t max_needed = max_tensor_bytes + pad_overhead;
+                if (max_needed < buf_alloc_size) {
+                    buf_alloc_size = std::max<size_t>(max_needed, alignment > 1 ? 2 * alignment : 1);
+                    if (alignment > 1) {
+                        buf_alloc_size = (buf_alloc_size + alignment - 1) & ~(alignment - 1);
+                        buf_alloc_size = std::min<size_t>(buf_alloc_size, max_per_buf);
+                    }
+                }
+            }
+
+            ggml_backend_buffer_type_t expected_buft = bufs.empty() ? nullptr : ggml_backend_buffer_get_type(bufs[0]);
+            std::vector<load_chunk> chunks;
+            std::vector<ggml_tensor *> other_dev_tensors;
+            bool can_parallel_dev = expected_buft != nullptr;
+
+            if (can_parallel_dev) {
+                for (ggml_tensor * cur : dev_tensors) {
+                    if (ggml_backend_buffer_get_type(cur->buffer) != expected_buft) {
+                        other_dev_tensors.push_back(cur);
+                        continue;
+                    }
+                    const auto * weight = get_weight(ggml_get_name(cur));
+                    const size_t n_size = ggml_nbytes(cur);
+                    if (n_size == 0) {
+                        continue;
+                    }
+                    const size_t file_align = files.at(weight->idx)->read_alignment();
+                    if (buf_alloc_size < (file_align > 1 ? 2 * file_align : 1)) {
+                        can_parallel_dev = false;
+                        break;
+                    }
+                    const size_t usable = (buf_alloc_size - (file_align - 1)) & ~(file_align - 1);
+                    size_t max_payload = file_align > 1 ? (usable > file_align ? usable - file_align : 0) : usable;
+                    const size_t type_size = ggml_type_size(cur->type);
+                    if (check_tensors && type_size > 1) {
+                        max_payload = (max_payload / type_size) * type_size;
+                    }
+                    if (max_payload == 0) {
+                        can_parallel_dev = false;
+                        break;
+                    }
+
+                    for (size_t t_offs = 0; t_offs < n_size; ) {
+                        const size_t slice_len = std::min(max_payload, n_size - t_offs);
+                        chunks.push_back({ cur, weight->idx, weight->offs + t_offs, t_offs, slice_len });
+                        t_offs += slice_len;
+                    }
+                }
+            }
+
+            async_upload_ctx upload;
+            const size_t n_buffers = std::min<size_t>(max_n_buffers, chunks.size());
+            if (can_parallel_dev && !chunks.empty() &&
+                upload.init(bufs, n_buffers, buf_alloc_size, /*require_pinned=*/ true, __func__)) {
+                const size_t n_workers = std::min<size_t>(n_load_threads, chunks.size());
+                const size_t max_inflight = std::max<size_t>(1, n_buffers - n_workers);
+
+                LLAMA_LOG_DEBUG("%s: parallel async upload for device %s (%zu threads, %zu x %.2f MiB pinned)\n",
+                    __func__, ggml_backend_dev_name(ggml_backend_get_device(upload.backend)),
+                    n_workers, n_buffers, buf_alloc_size / 1024.0 / 1024.0);
+
+                struct slot_payload {
+                    load_chunk   chunk{};
+                    const void * data_ptr = nullptr;
+                };
+                std::vector<slot_payload> payloads(n_buffers);
+
+                std::mutex mtx;
+                std::condition_variable cv_worker;
+                std::condition_variable cv_main;
+                std::deque<size_t> free_slots;
+                std::deque<size_t> ready_slots;
+                for (size_t i = 0; i < n_buffers; ++i) {
+                    free_slots.push_back(i);
+                }
+
+                size_t next_chunk = 0;
+                bool stop = false;
+                std::exception_ptr worker_err;
+
+                // declared after `upload` so workers join before GPU events and pinned buffers are freed
+                worker_pool_guard pool{ mtx, cv_worker, stop, {} };
+                pool.workers.reserve(n_workers);
+
+                for (size_t wi = 0; wi < n_workers; ++wi) {
+                    pool.workers.emplace_back([&]() {
+                        for (;;) {
+                            size_t slot_idx = 0;
+                            load_chunk chunk{};
+                            {
+                                std::unique_lock<std::mutex> lock(mtx);
+                                cv_worker.wait(lock, [&] {
+                                    return stop || next_chunk >= chunks.size() || !free_slots.empty();
+                                });
+                                if (stop || next_chunk >= chunks.size()) {
+                                    break;
+                                }
+                                chunk = chunks[next_chunk++];
+                                slot_idx = free_slots.front();
+                                free_slots.pop_front();
+                                if (next_chunk >= chunks.size()) {
+                                    cv_worker.notify_all();
+                                }
+                            }
+
+                            try {
+                                const auto & file = files.at(chunk.file_idx);
+                                const size_t file_align = file->read_alignment();
+                                const size_t aligned_offs = chunk.file_offs & ~(file_align - 1);
+                                const size_t pad_head = chunk.file_offs - aligned_offs;
+                                const size_t aligned_len = (pad_head + chunk.data_size + file_align - 1) & ~(file_align - 1);
+
+                                const uintptr_t base_addr = reinterpret_cast<uintptr_t>(upload.host_ptrs[slot_idx]);
+                                const uintptr_t dst_aligned = (base_addr + file_align - 1) & ~(file_align - 1);
+
+                                file->read_raw_at_unsafe(reinterpret_cast<void *>(dst_aligned), aligned_offs, aligned_len);
+
+                                const void * data_ptr = reinterpret_cast<const void *>(dst_aligned + pad_head);
+                                if (check_tensors && !ggml_validate_row_data(chunk.tensor->type, data_ptr, chunk.data_size)) {
+                                    throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(chunk.tensor)));
+                                }
+
+                                payloads[slot_idx].chunk = chunk;
+                                payloads[slot_idx].data_ptr = data_ptr;
+
+                                {
+                                    std::lock_guard<std::mutex> lock(mtx);
+                                    ready_slots.push_back(slot_idx);
+                                }
+                                cv_main.notify_one();
+                            } catch (...) {
+                                {
+                                    std::lock_guard<std::mutex> lock(mtx);
+                                    if (!worker_err) {
+                                        worker_err = std::current_exception();
+                                    }
+                                    stop = true;
+                                    free_slots.push_back(slot_idx);
+                                }
+                                cv_worker.notify_all();
+                                cv_main.notify_one();
+                                break;
+                            }
+                        }
+                    });
+                }
+
+                std::deque<size_t> inflight_slots;
+                auto recycle_oldest_inflight = [&]() {
+                    const size_t old_slot = inflight_slots.front();
+                    inflight_slots.pop_front();
+                    ggml_backend_event_synchronize(upload.events[old_slot]);
+                    upload.event_recorded[old_slot] = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        free_slots.push_back(old_slot);
+                    }
+                    cv_worker.notify_one();
+                };
+
+                size_t chunks_uploaded = 0;
+                while (chunks_uploaded < chunks.size()) {
+                    size_t ready_slot = SIZE_MAX;
+                    std::exception_ptr err;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        if (!worker_err && ready_slots.empty() && inflight_slots.empty()) {
+                            cv_main.wait(lock, [&] {
+                                return worker_err != nullptr || !ready_slots.empty() || stop;
+                            });
+                        }
+                        if (worker_err) {
+                            err = worker_err;
+                        } else if (!ready_slots.empty()) {
+                            ready_slot = ready_slots.front();
+                            ready_slots.pop_front();
+                        }
+                    }
+
+                    if (err) {
+                        pool.stop_and_join();
+                        std::rethrow_exception(err);
+                    }
+
+                    if (ready_slot == SIZE_MAX) {
+                        if (!inflight_slots.empty()) {
+                            recycle_oldest_inflight();
+                            continue;
+                        }
+                        break;
+                    }
+
+                    if (progress_callback) {
+                        if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
+                        }
+                    }
+
+                    const auto & payload = payloads[ready_slot];
+                    ggml_backend_tensor_set_async(upload.backend, payload.chunk.tensor, payload.data_ptr,
+                                                  payload.chunk.tensor_offs, payload.chunk.data_size);
+                    ggml_backend_event_record(upload.events[ready_slot], upload.backend);
+                    upload.event_recorded[ready_slot] = true;
+                    inflight_slots.push_back(ready_slot);
+
+                    size_done += payload.chunk.data_size;
+                    chunks_uploaded++;
+
+                    if (inflight_slots.size() >= max_inflight) {
+                        recycle_oldest_inflight();
+                    }
+                }
+
+                pool.stop_and_join();
+                upload.reset();
+
+                fallback_tensors.insert(fallback_tensors.end(), other_dev_tensors.begin(), other_dev_tensors.end());
+            } else {
+                fallback_tensors.insert(fallback_tensors.end(), dev_tensors.begin(), dev_tensors.end());
+            }
+        }
+
+        if (!host_tensors.empty()) {
+            sort_by_file_order(host_tensors);
+
+            constexpr size_t host_chunk_size = 16 * MiB;
+            std::vector<load_chunk> host_chunks;
+            for (ggml_tensor * cur : host_tensors) {
+                const auto * weight = get_weight(ggml_get_name(cur));
+                const size_t n_size = ggml_nbytes(cur);
+                if (n_size == 0) {
+                    continue;
+                }
+                size_t max_payload = host_chunk_size;
+                const size_t type_size = ggml_type_size(cur->type);
+                if (check_tensors && type_size > 1) {
+                    max_payload = std::max<size_t>(type_size, (max_payload / type_size) * type_size);
+                }
+                for (size_t t_offs = 0; t_offs < n_size; ) {
+                    const size_t slice_len = std::min(max_payload, n_size - t_offs);
+                    host_chunks.push_back({ cur, weight->idx, weight->offs + t_offs, t_offs, slice_len });
+                    t_offs += slice_len;
+                }
+            }
+
+            if (!host_chunks.empty()) {
+                const size_t n_workers = std::min<size_t>(n_load_threads, host_chunks.size());
+
+                std::mutex mtx;
+                std::condition_variable cv_worker;
+                std::condition_variable cv_main;
+                size_t next_chunk = 0;
+                size_t completed_chunks = 0;
+                size_t completed_bytes = 0;
+                bool stop = false;
+                std::exception_ptr worker_err;
+
+                worker_pool_guard pool{ mtx, cv_worker, stop, {} };
+                pool.workers.reserve(n_workers);
+
+                for (size_t wi = 0; wi < n_workers; ++wi) {
+                    pool.workers.emplace_back([&]() {
+                        for (;;) {
+                            load_chunk chunk{};
+                            {
+                                std::lock_guard<std::mutex> lock(mtx);
+                                if (stop || next_chunk >= host_chunks.size()) {
+                                    break;
+                                }
+                                chunk = host_chunks[next_chunk++];
+                            }
+
+                            try {
+                                const auto & file = files.at(chunk.file_idx);
+                                uint8_t * dst = reinterpret_cast<uint8_t *>(chunk.tensor->data) + chunk.tensor_offs;
+                                file->read_raw_at(dst, chunk.file_offs, chunk.data_size);
+                                if (check_tensors && !ggml_validate_row_data(chunk.tensor->type, dst, chunk.data_size)) {
+                                    throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(chunk.tensor)));
+                                }
+                                {
+                                    std::lock_guard<std::mutex> lock(mtx);
+                                    completed_chunks++;
+                                    completed_bytes += chunk.data_size;
+                                }
+                                cv_main.notify_one();
+                            } catch (...) {
+                                {
+                                    std::lock_guard<std::mutex> lock(mtx);
+                                    if (!worker_err) {
+                                        worker_err = std::current_exception();
+                                    }
+                                    stop = true;
+                                }
+                                cv_main.notify_one();
+                                break;
+                            }
+                        }
+                    });
+                }
+
+                size_t reported_chunks = 0;
+                while (reported_chunks < host_chunks.size()) {
+                    size_t newly_completed_bytes = 0;
+                    std::exception_ptr err;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_main.wait(lock, [&] {
+                            return worker_err != nullptr || completed_chunks > reported_chunks || stop;
+                        });
+                        if (worker_err) {
+                            err = worker_err;
+                        } else {
+                            reported_chunks = completed_chunks;
+                            newly_completed_bytes = completed_bytes;
+                            completed_bytes = 0;
+                        }
+                    }
+
+                    if (err) {
+                        pool.stop_and_join();
+                        std::rethrow_exception(err);
+                    }
+
+                    if (progress_callback) {
+                        if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
+                        }
+                    }
+
+                    size_done += newly_completed_bytes;
+                }
+
+                pool.stop_and_join();
+            }
+        }
+
+        tensors = std::move(fallback_tensors);
+    }
+
+    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
+    // NVMe raid configurations might require more / larger buffers.
+    constexpr size_t n_buffers = 4;
+
+    // Buffer size: balance between memory usage and I/O efficiency
+    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+
+    async_upload_ctx upload_single;
+    size_t buffer_idx = 0; // buffer to use for async loads
+    if (!tensors.empty() && !use_mmap && !check_tensors && n_load_threads == 1) {
+        if (upload_single.init(bufs, n_buffers, buffer_size, /*require_pinned=*/ false, __func__)) {
+            LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
+                ggml_backend_dev_name(ggml_backend_get_device(upload_single.backend)),
+                ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
+                ggml_backend_name(upload_single.backend));
+        }
+    }
+    ggml_backend_t upload_backend = upload_single.backend;
 
     // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
     // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
@@ -1952,10 +2451,13 @@ bool llama_model_loader::load_all_data(
                         size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
 
                         // Align the destination pointer within the pinned buffer
-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
+                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(upload_single.host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
 
                         // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        if (upload_single.event_recorded[buffer_idx]) {
+                            ggml_backend_event_synchronize(upload_single.events[buffer_idx]);
+                            upload_single.event_recorded[buffer_idx] = false;
+                        }
 
                         // Read aligned chunk from file
                         file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
@@ -1978,7 +2480,8 @@ bool llama_model_loader::load_all_data(
                         // Async upload actual data to GPU
                         ggml_backend_tensor_set_async(upload_backend, cur,
                                                       reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        ggml_backend_event_record(upload_single.events[buffer_idx], upload_backend);
+                        upload_single.event_recorded[buffer_idx] = true;
 
                         data_read += data_to_copy;
                         bytes_read += read_size;
@@ -2021,14 +2524,7 @@ bool llama_model_loader::load_all_data(
     }
 
     // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
+    upload_single.reset();
 
     // check validation results
     bool validation_failed = false;
