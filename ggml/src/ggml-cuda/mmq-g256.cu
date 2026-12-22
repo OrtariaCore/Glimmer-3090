@@ -43,9 +43,9 @@ static int64_t g256_min_cols() {
     return n;
 }
 
-// longer context: a needle was lost at 1M tokens and the cause is not known, set a larger value to use G256 there
+// no limit by default, set a smaller value to use the other quantized paths for long contexts
 static int64_t g256_max_kv() {
-    static const int64_t n = g256_env("GGML_CUDA_G256_MAX_KV", 262144);
+    static const int64_t n = g256_env("GGML_CUDA_G256_MAX_KV", 1 << 22);
     return n;
 }
 

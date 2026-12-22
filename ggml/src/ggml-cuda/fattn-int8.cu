@@ -399,8 +399,8 @@ bool ggml_cuda_flash_attn_ext_int8_supported(const int cc, const ggml_tensor * d
     static const bool enabled  = fa8_env("GGML_CUDA_FATTN_INT8", 1) != 0;
     static const int  min_cols = fa8_env("GGML_CUDA_FATTN_INT8_MIN_COLS", 256);
     static const int  min_kv   = fa8_env("GGML_CUDA_FATTN_INT8_MIN_KV", 4096);
-    // longer context: a needle was lost at 1M tokens and the cause is not known, set a larger value to use INT8 there
-    static const int  max_kv   = fa8_env("GGML_CUDA_FATTN_INT8_MAX_KV", 262144);
+    // no limit by default. At 1M tokens a needle was lost once with INT8, set a smaller value to use the FP16 kernel for long contexts
+    static const int  max_kv   = fa8_env("GGML_CUDA_FATTN_INT8_MAX_KV", 1 << 22);
 
     // only measured on GA10x
     if (!enabled || cc != GGML_CUDA_CC_AMPERE_GA10X || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
