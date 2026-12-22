@@ -797,6 +797,18 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
+    // P11 L2b: set/clear 1-sequence tree attention ancestor bitmask for the next decode ubatch
+    LLAMA_API void llama_memory_set_tree_mask(
+            llama_memory_t mem,
+          const uint32_t * mask,
+                 int32_t   n_tokens);
+
+    // P11 L2b: remove rejected cells from the last 1-sequence tree ubatch (bit k set = keep token k)
+    LLAMA_API void llama_memory_tree_prune_cells(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                  uint32_t keep_mask);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence [TAG_LLAMA_SEQ_ID_NEG]

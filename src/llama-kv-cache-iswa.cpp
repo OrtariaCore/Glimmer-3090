@@ -115,6 +115,16 @@ void llama_kv_cache_iswa::clear(bool data) {
     kv_swa ->clear(data);
 }
 
+void llama_kv_cache_iswa::set_tree_mask(const uint32_t * mask, int32_t n_tokens) {
+    kv_base->set_tree_mask(mask, n_tokens);
+    kv_swa ->set_tree_mask(mask, n_tokens);
+}
+
+void llama_kv_cache_iswa::tree_prune_cells(llama_seq_id seq_id, uint32_t keep_mask) {
+    kv_base->tree_prune_cells(seq_id, keep_mask);
+    kv_swa ->tree_prune_cells(seq_id, keep_mask);
+}
+
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 

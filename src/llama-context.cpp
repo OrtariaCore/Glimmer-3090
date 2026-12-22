@@ -5385,6 +5385,22 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     mem->clear(data);
 }
 
+void llama_memory_set_tree_mask(llama_memory_t mem, const uint32_t * mask, int32_t n_tokens) {
+    if (!mem) {
+        return;
+    }
+
+    mem->set_tree_mask(mask, n_tokens);
+}
+
+void llama_memory_tree_prune_cells(llama_memory_t mem, llama_seq_id seq_id, uint32_t keep_mask) {
+    if (!mem) {
+        return;
+    }
+
+    mem->tree_prune_cells(seq_id, keep_mask);
+}
+
 bool llama_memory_seq_rm(
         llama_memory_t mem,
           llama_seq_id seq_id,

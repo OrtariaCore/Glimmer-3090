@@ -357,7 +357,8 @@ struct server_slot {
 
     llama_tokens spec_draft;
     common_speculative_tree spec_tree;
-    int32_t tree_n_seqs = 0; // 8 when P11 L2a is active for slot 0, else 0
+    std::vector<uint32_t> spec_tree_mask; // L2b: 1-seq ancestor bitmasks for current tree batch
+    int32_t tree_n_seqs = 0; // 8 for L2a, 1 for L2b, 0 when disabled
     bool tree_seqs_synced = false;
 
     void clear_tree_seqs() {
@@ -547,6 +548,7 @@ struct server_slot {
         if (can_speculate()) {
             spec_draft.clear();
             spec_tree.clear();
+            spec_tree_mask.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -735,6 +737,30 @@ struct server_slot {
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
         if (!spec_tree.empty()) {
             GGML_ASSERT(spec_i_batch.empty());
+            const auto pos0 = prompt.tokens.pos_next();
+
+            if (tree_n_seqs == 1) {
+                // L2b: 1-sequence tree using ancestor bitmask
+                const size_t n_nodes = spec_tree.nodes.size();
+                spec_tree_mask.resize(1 + n_nodes);
+                spec_tree_mask[0] = 1u;
+                for (size_t j = 0; j < n_nodes; ++j) {
+                    const int32_t p = spec_tree.nodes[j].parent;
+                    spec_tree_mask[j + 1] = (1u << (j + 1)) | (p < 0 ? spec_tree_mask[0] : spec_tree_mask[p + 1]);
+                }
+
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(id, sampled, pos0, true, false);
+                for (const auto & nd : spec_tree.nodes) {
+                    spec_i_batch.push_back(batch.size());
+                    add_ok &= batch.add(id, nd.token, pos0 + nd.depth, true, false);
+                }
+
+                GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and tree draft tokens");
+                prompt.tokens.push_back(tok_track);
+                return;
+            }
+
             GGML_ASSERT(tree_n_seqs == common_speculative_tree::MAX_LEAVES_8SEQ);
 
             auto * mem_tgt = llama_get_memory(ctx_tgt);
@@ -746,7 +772,6 @@ struct server_slot {
                 tree_seqs_synced = true;
             }
 
-            const auto pos0 = prompt.tokens.pos_next();
             spec_i_batch.push_back(batch.size());
             std::vector<llama_seq_id> root_extra;
             root_extra.reserve(tree_n_seqs - 1);
@@ -1555,7 +1580,9 @@ private:
         if (p11_l2_mode == 1 && has_spec && params_base.n_parallel == 1) {
             params_tgt.n_parallel = common_speculative_tree::MAX_LEAVES_8SEQ;
             params_tgt.kv_unified = true;
-            SRV_INF("%s", "LLAMA_P11_L2=1: reserving 8 unified sequences on ctx_tgt for 15-node tree verification\n");
+            SRV_INF("%s", "LLAMA_P11_L2=1: reserving 8 unified sequences on ctx_tgt for 15-node tree verification (L2a)\n");
+        } else if (p11_l2_mode >= 2 && has_spec && params_base.n_parallel == 1) {
+            SRV_INF("%s", "LLAMA_P11_L2=2: 1-sequence 15-node tree verification with bitmask + cell pruning (L2b)\n");
         }
 
         llama_init = common_init_from_params(params_tgt);
@@ -1749,8 +1776,12 @@ private:
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
-            if (p11_l2_mode == 1 && has_spec && params_base.n_parallel == 1 && i == 0) {
-                slots.back().tree_n_seqs = common_speculative_tree::MAX_LEAVES_8SEQ;
+            if (has_spec && params_base.n_parallel == 1 && i == 0) {
+                if (p11_l2_mode == 1) {
+                    slots.back().tree_n_seqs = common_speculative_tree::MAX_LEAVES_8SEQ;
+                } else if (p11_l2_mode >= 2) {
+                    slots.back().tree_n_seqs = 1;
+                }
             }
         }
 
@@ -4371,7 +4402,8 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
-                        const bool use_tree = p11_l2_mode == 1 && slot.tree_n_seqs == common_speculative_tree::MAX_LEAVES_8SEQ &&
+                        const bool use_tree = ((p11_l2_mode == 1 && slot.tree_n_seqs == common_speculative_tree::MAX_LEAVES_8SEQ) ||
+                                               (p11_l2_mode >= 2 && slot.tree_n_seqs == 1)) &&
                             !spec_reject && common_sampler_is_argmax(slot.smpl.get()) &&
                             common_speculative_get_synth_probs(spec.get()).empty() &&
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
@@ -5207,6 +5239,7 @@ private:
         if (victim->can_speculate()) {
             victim->spec_draft.clear();
             victim->spec_tree.clear();
+            victim->spec_tree_mask.clear();
             victim->spec_draft_q.clear();
             victim->spec_i_batch.clear();
             victim->spec_ckpt.clear();
@@ -5265,6 +5298,16 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // L2b: attach 1-sequence tree bitmask if slot 0 has a pending 1-seq tree batch
+        const uint32_t * tree_mask_ptr = nullptr;
+        int32_t          tree_mask_n   = 0;
+        if (p11_l2_mode >= 2 && !slots.empty() && !slots[0].spec_tree_mask.empty() &&
+                batch.view.size() == (int32_t) slots[0].spec_tree_mask.size()) {
+            tree_mask_ptr = slots[0].spec_tree_mask.data();
+            tree_mask_n   = (int32_t) slots[0].spec_tree_mask.size();
+            llama_memory_set_tree_mask(llama_get_memory(ctx_tgt), tree_mask_ptr, tree_mask_n);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5274,6 +5317,10 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        if (tree_mask_ptr != nullptr) {
+            llama_memory_set_tree_mask(llama_get_memory(ctx_tgt), nullptr, 0);
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5523,6 +5570,7 @@ private:
             if (!slot.spec_tree.empty()) {
                 auto tree         = std::move(slot.spec_tree);
                 slot.spec_tree.clear();
+                slot.spec_tree_mask.clear();
                 auto spec_i_batch = std::move(slot.spec_i_batch);
 
                 const size_t n_draft = tree.nodes.size();
@@ -5568,18 +5616,31 @@ private:
                 const size_t n_accepted = ids.size() - 1;
                 const llama_pos pos_keep_end = pos0 + (llama_pos) accepted_rows.size();
 
-                // Recover the exact KV cells of the accepted path on ctx_tgt across all 8 fixed sequences
+                // Recover the exact KV cells of the accepted path on ctx_tgt
                 {
                     auto * mem_tgt = llama_get_memory(ctx_tgt);
-                    const int32_t seq_win = cur_node < 0 ? 0 : __builtin_ctz((unsigned) tree.nodes[cur_node].seq_mask);
-                    GGML_ASSERT(seq_win >= 0 && seq_win < slot.tree_n_seqs);
-                    GGML_ASSERT(llama_memory_seq_rm(mem_tgt, seq_win, pos_keep_end, -1));
-                    for (int32_t s = 0; s < slot.tree_n_seqs; ++s) {
-                        if (s == seq_win) {
-                            continue;
+                    if (slot.tree_n_seqs == 1) {
+                        // L2b: prune rejected cells from the 1-seq tree ubatch in place
+                        uint32_t keep_mask = 0;
+                        const int32_t row0 = spec_i_batch[0] - off;
+                        for (int32_t r : accepted_rows) {
+                            const int32_t rel = r - row0;
+                            GGML_ASSERT(rel >= 0 && rel < 32);
+                            keep_mask |= (1u << rel);
                         }
-                        GGML_ASSERT(llama_memory_seq_rm(mem_tgt, s, pos0, -1));
-                        llama_memory_seq_cp(mem_tgt, seq_win, s, pos0, pos_keep_end);
+                        llama_memory_tree_prune_cells(mem_tgt, slot.id, keep_mask);
+                    } else {
+                        // L2a: recover across all 8 fixed sequences
+                        const int32_t seq_win = cur_node < 0 ? 0 : __builtin_ctz((unsigned) tree.nodes[cur_node].seq_mask);
+                        GGML_ASSERT(seq_win >= 0 && seq_win < slot.tree_n_seqs);
+                        GGML_ASSERT(llama_memory_seq_rm(mem_tgt, seq_win, pos_keep_end, -1));
+                        for (int32_t s = 0; s < slot.tree_n_seqs; ++s) {
+                            if (s == seq_win) {
+                                continue;
+                            }
+                            GGML_ASSERT(llama_memory_seq_rm(mem_tgt, s, pos0, -1));
+                            llama_memory_seq_cp(mem_tgt, seq_win, s, pos0, pos_keep_end);
+                        }
                     }
                 }
 

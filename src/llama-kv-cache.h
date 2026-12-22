@@ -137,6 +137,10 @@ public:
 
     void clear(bool data) override;
 
+    void set_tree_mask   (const uint32_t * mask, int32_t n_tokens) override;
+    void tree_prune_cells(llama_seq_id seq_id, uint32_t keep_mask) override;
+    bool has_tree_mask() const { return !tree_mask.empty(); }
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -348,6 +352,10 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    // P11 L2b: 1-sequence tree attention ancestor bitmask and placed cell indices
+    std::vector<uint32_t> tree_mask;
+    std::vector<uint32_t> last_tree_cells;
 
     std::vector<kv_layer> layers;
 

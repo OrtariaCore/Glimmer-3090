@@ -426,12 +426,50 @@ void llama_kv_cache::clear(bool data) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
+    tree_mask.clear();
+    last_tree_cells.clear();
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+void llama_kv_cache::set_tree_mask(const uint32_t * mask, int32_t n_tokens) {
+    if (mask == nullptr || n_tokens <= 0) {
+        tree_mask.clear();
+    } else {
+        tree_mask.assign(mask, mask + n_tokens);
+    }
+}
+
+void llama_kv_cache::tree_prune_cells(llama_seq_id seq_id, uint32_t keep_mask) {
+    if (other || last_tree_cells.empty()) {
+        last_tree_cells.clear();
+        return;
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    uint32_t min_freed = cells.size();
+    for (size_t k = 0; k < last_tree_cells.size(); ++k) {
+        if ((keep_mask & (1u << k)) == 0) {
+            const uint32_t c = last_tree_cells[k];
+            if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+                if (cells.seq_rm(c, seq_id)) {
+                    min_freed = std::min(min_freed, c);
+                }
+            }
+        }
+    }
+
+    if (min_freed < cells.size() && min_freed < head) {
+        head = min_freed;
+    }
+    last_tree_cells.clear();
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1239,6 +1277,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    if (!tree_mask.empty() && sinfo.n_stream() == 1 && sinfo.size() == tree_mask.size()) {
+        last_tree_cells = sinfo.idxs[0];
+    } else {
+        last_tree_cells.clear();
+    }
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -1984,6 +2028,51 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        // P11 L2b: patch the n_tokens x n_tokens intra-tree attention mask onto the exact tree cell columns
+        if (n_stream == 1 && !tree_mask.empty() && tree_mask.size() == n_tokens && last_tree_cells.size() == n_tokens) {
+            std::vector<int64_t> col_of(n_tokens, -1);
+            if (rows == nullptr) {
+                for (uint32_t k = 0; k < n_tokens; ++k) {
+                    col_of[k] = (int64_t) last_tree_cells[k];
+                }
+            } else {
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    const int32_t cell = rows[c];
+                    for (uint32_t k = 0; k < n_tokens; ++k) {
+                        if (cell == (int32_t) last_tree_cells[k]) {
+                            col_of[k] = c;
+                        }
+                    }
+                }
+            }
+
+            if (dst->type == GGML_TYPE_F16) {
+                auto * data = (ggml_fp16_t *) dst->data;
+                const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const uint32_t bits = tree_mask[i];
+                    for (uint32_t k = 0; k < n_tokens; ++k) {
+                        const int64_t c = col_of[k];
+                        if (c >= 0 && c < n_kv) {
+                            data[(uint64_t) n_kv * i + (uint64_t) c] = (bits & (1u << k)) ? keep : drop;
+                        }
+                    }
+                }
+            } else {
+                auto * data = (float *) dst->data;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const uint32_t bits = tree_mask[i];
+                    for (uint32_t k = 0; k < n_tokens; ++k) {
+                        const int64_t c = col_of[k];
+                        if (c >= 0 && c < n_kv) {
+                            data[(uint64_t) n_kv * i + (uint64_t) c] = (bits & (1u << k)) ? 0.0f : -INFINITY;
+                        }
+                    }
+                }
+            }
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -3224,7 +3313,7 @@ bool llama_kv_cache_context::is_reserve() const {
 }
 
 int32_t llama_kv_cache_context::get_causal_prefix(const llama_ubatch & ubatch) const {
-    if (is_reserve() || ubatch.n_seqs_unq != 1 || ubatch.is_pos_2d() || ubatch.n_tokens == 0) {
+    if (is_reserve() || kv->has_tree_mask() || ubatch.n_seqs_unq != 1 || ubatch.is_pos_2d() || ubatch.n_tokens == 0) {
         return -1;
     }
 
