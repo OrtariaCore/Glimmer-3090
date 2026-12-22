@@ -56,6 +56,8 @@ int main(int argc, char ** argv) {
     assert(!is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_P }; }));
     assert( is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE }; }));
     assert( is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K }; p.top_k = 1; }));
+    // greedy chain, but temp > 0 is always refused
+    assert(!is_argmax(model.get(), [](P & p) { p.temp = 0.8f; p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K }; p.top_k = 1; }));
 
     llama_backend_free();
 
