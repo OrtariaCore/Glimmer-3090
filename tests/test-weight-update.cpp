@@ -205,13 +205,26 @@ int main() {
         check(std::string("graph copy ") + r.name);
     }
 
-    // new weights at the address of freed ones
+    // write through another tensor at the address of the weight
     reset();
     check("reset");
-    const void * old = dev->w->data;
+    {
+        const std::vector<uint8_t> data = make_blocks(N_ROWS/2*row, false);
+        for_both([&](model & m) {
+            ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(params));
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, N_EMBD, N_ROWS/2);
+            GGML_ASSERT(ggml_backend_tensor_alloc(m.w->buffer, t, m.w->data) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        });
+        check("other tensor at the same address");
+    }
+
+    // new buffer
+    reset();
+    check("reset");
     dev.reset();
     dev = std::make_unique<model>(gpu.get(), x_data);
-    printf("address reused: %s\n", dev->w->data == old ? "yes" : "no");
     const std::vector<uint8_t> data = make_blocks(size, false);
     for_both([&](model & m) { ggml_backend_tensor_set(m.w, data.data(), 0, size); });
     check("new buffer with varying scales");
