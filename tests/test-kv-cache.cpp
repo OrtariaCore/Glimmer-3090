@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,58 @@ int main() {
         }
     }
 
+    // seq_is_prefix agrees with a scan of all the cells after random edits
+    {
+        const uint32_t n = 24;
+
+        std::mt19937 rng(1234);
+        auto rnd = [&](uint32_t k) { return (uint32_t) (rng() % k); };
+
+        llama_kv_cells cells;
+        cells.resize(n);
+
+        int n_prefix = 0;
+        for (int step = 0; step < 200000; ++step) {
+            const uint32_t     i = rnd(n);
+            const llama_seq_id s = rnd(8) == 0;
+
+            switch (rnd(64)) {
+                case 0: cells.reset(); break;
+                case 1: cells.seq_rm(s, rnd(n), rnd(2) ? rnd(n) : n + 8); break;
+                case 2: if (!cells.is_empty(i)) { cells.rm(i); } break;
+                case 3: cells.seq_keep(i, s); break;
+                case 4: if (!cells.is_empty(i)) { cells.pos_add(i, (int) rnd(5) - 2); cells.reset_shift(); } break;
+                case 5: if (!cells.is_empty(i)) { cells.pos_div(i, 2); cells.reset_shift(); } break;
+                case 6: if (!cells.is_empty(i) && !cells.seq_has(i, s)) { cells.seq_add(i, s); } break;
+                case 7: {
+                    const auto saved = cells.cp(i, n - i);
+                    cells.set(rnd(i + 1), saved);
+                } break;
+                default: {
+                    const uint32_t e = cells.used_max_p1() < n && rnd(16) ? cells.used_max_p1() : i;
+                    if (cells.is_empty(e)) {
+                        cells.pos_set(e, rnd(32) ? e : rnd(n));
+                        cells.seq_add(e, s && rnd(4) == 0);
+                    }
+                } break;
+            }
+
+            for (llama_seq_id q = 0; q < 2; ++q) {
+                uint32_t len = 0;
+                while (len < n && !cells.is_empty(len) && cells.seq_has(len, q) && cells.pos_get(len) == (llama_pos) len) {
+                    ++len;
+                }
+                bool expected = true;
+                for (uint32_t j = len; j < n; ++j) {
+                    expected &= cells.is_empty(j);
+                }
+                GGML_ASSERT(cells.seq_is_prefix(q) == expected);
+                n_prefix += expected && len > 2;
+            }
+        }
+        GGML_ASSERT(n_prefix > 1000);
+    }
+
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
@@ -146,7 +199,7 @@ int main() {
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
-        uint32_t prefix = 0;
+        int32_t prefix = -1; // n_past of the implicit causal mask, -1 if the dense mask is needed
 
         // returns the first cell that takes the tokens
         auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
@@ -174,12 +227,16 @@ int main() {
             GGML_ASSERT(ctx.apply());
             prefix = ctx.get_causal_prefix(ubatch);
 
+            // several sequences need the dense mask
+            ubatch.n_seqs_unq = 2;
+            GGML_ASSERT(ctx.get_causal_prefix(ubatch) == -1);
+
             return sinfo.head();
         };
 
         GGML_ASSERT(add(0, 0, 4) == 0 && prefix == 0);
         GGML_ASSERT(add(0, 4, 4) == 4 && prefix == 4);
-        GGML_ASSERT(add(1, 0, 4) == 8 && prefix == 0);
+        GGML_ASSERT(add(1, 0, 4) == 8 && prefix == -1);
 
         // the tail of sequence 0, the other sequence keeps its cells
         GGML_ASSERT(kv.seq_rm(0, 5, -1));
@@ -187,7 +244,7 @@ int main() {
         GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
 
         // the next tokens go to the lowest freed cell
-        GGML_ASSERT(add(0, 5, 2) == 5 && prefix == 0);
+        GGML_ASSERT(add(0, 5, 2) == 5 && prefix == -1);
 
         // p1 is not part of the range
         GGML_ASSERT(kv.seq_rm(0, -1, 2));
@@ -196,7 +253,7 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 6);
 
         // freed cells are taken in cell order, so a higher position can sit in a lower cell
-        GGML_ASSERT(add(0, 7, 3) == 0 && prefix == 0);
+        GGML_ASSERT(add(0, 7, 3) == 0 && prefix == -1);
         GGML_ASSERT(kv.seq_rm(0, 6, -1));
         GGML_ASSERT(add(0, 6, 1) == 0);
 
@@ -210,6 +267,33 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+
+        // a rollback of the tail keeps the causal prefix
+        kv.clear(false);
+        GGML_ASSERT(add(0, 0, 8) == 0 && prefix == 0);
+        GGML_ASSERT(kv.seq_rm(0, 6, -1));
+        GGML_ASSERT(add(0, 6, 4) == 6 && prefix == 6);
+
+        // a hole: the next token takes a lower cell than its position
+        GGML_ASSERT(kv.seq_rm(0, 2, 4));
+        GGML_ASSERT(add(0, 10, 1) == 2 && prefix == -1);
+        add(0, 11, 4);
+        GGML_ASSERT(prefix == -1);
+
+        // a gap in the positions
+        kv.clear(false);
+        add(0, 0, 8);
+        add(0, 9, 2);
+        GGML_ASSERT(prefix == -1);
+
+        // shared cells are valid for both sequences, the cells of another sequence are not
+        kv.clear(false);
+        add(0, 0, 4);
+        kv.seq_cp(0, 1, -1, -1);
+        add(1, 4, 2);
+        GGML_ASSERT(prefix == 4);
+        add(0, 4, 2);
+        GGML_ASSERT(prefix == -1);
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

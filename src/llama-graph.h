@@ -610,8 +610,8 @@ public:
 
     const llama_kv_cache_iswa_context * mctx;
 
-    ggml_tensor * mask_prefix = nullptr;
-    ggml_tensor * mask_tail   = nullptr;
+    // set when self_attn_mask is an implicit causal mask
+    ggml_tensor * mask_causal = nullptr;
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
@@ -1473,7 +1473,8 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
-    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+    ggml_tensor * build_attn_inp_causal_mask(const llama_kv_cache_context * mctx_base, llm_attn_mask & mask) const;
+    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa(bool causal_mask = false) const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
 

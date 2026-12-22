@@ -897,16 +897,11 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    if (mask_tail) {
-        if (mask_tail->buffer) {
-            GGML_ASSERT(ggml_backend_buffer_is_host(mask_prefix->buffer) && ggml_backend_buffer_is_host(mask_tail->buffer));
-            memset(mask_prefix->data, 0, ggml_nbytes(mask_prefix));
-            auto * row = (ggml_fp16_t *) mask_tail->data;
-            for (int64_t i = 0; i < mask_tail->ne[1]; ++i) {
-                std::fill(row, row + i + 1, ggml_fp32_to_fp16(0.0f));
-                std::fill(row + i + 1, row + mask_tail->ne[0], ggml_fp32_to_fp16(-INFINITY));
-                row += mask_tail->ne[0];
-            }
+    if (mask_causal) {
+        if (mask_causal->buffer) {
+            const int32_t n_past = mctx->get_base()->get_causal_prefix(*ubatch);
+            GGML_ASSERT(n_past >= 0);
+            ggml_backend_tensor_set(mask_causal, &n_past, 0, sizeof(n_past));
         }
     } else {
         mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
@@ -924,11 +919,6 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
-    // The cell order can change even when the padded size stays the same.
-    if (mask_tail) {
-        return false;
-    }
-
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
@@ -941,7 +931,11 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (mask_causal) {
+        // the cell order can change even when the sizes stay the same
+        res &= params.cparams.causal_attn && self_attn_mask.n_kv == mctx->get_base()->get_n_kv() &&
+            mctx->get_base()->get_causal_prefix(params.ubatch) >= 0;
+    } else if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
@@ -4181,10 +4175,60 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
     return (llm_graph_input_attn_kv_msa *) res->add_input(std::move(inp));
 }
 
+// replace the dense mask of the non-SWA layers with n_past when the K/V cells are a causal prefix
+// return nullptr if the dense mask is needed
+ggml_tensor * llm_graph_context::build_attn_inp_causal_mask(const llama_kv_cache_context * mctx_base, llm_attn_mask & mask) const {
+    static const char * env = getenv("LLAMA_ATTN_CAUSAL_MASK");
+    if (env && atoi(env) == 0) {
+        return nullptr;
+    }
+
+    if (!cparams.flash_attn || !cparams.causal_attn || !cparams.offload_kqv || hparams.use_alibi || mask.rows ||
+            !sched || ggml_backend_sched_get_n_backends(sched) != 2) {
+        return nullptr;
+    }
+
+    // the reserve graph sizes the compute buffer: with several sequences the dense mask must fit in it
+    if (mctx_base->is_reserve() ? cparams.n_seq_max != 1 : mctx_base->get_causal_prefix(ubatch) < 0) {
+        return nullptr;
+    }
+
+    auto * dev = ggml_backend_get_device(ggml_backend_sched_get_backend(sched, 0));
+
+    int il_base = -1;
+    for (int il = 0; il < (int) hparams.n_layer(); ++il) {
+        if (model.dev_layer(il) != dev) {
+            return nullptr;
+        }
+        if (il_base < 0 && !hparams.is_swa(il)) {
+            il_base = il;
+        }
+    }
+    if (il_base < 0) {
+        return nullptr;
+    }
+
+    // the scheduler copies this host input after the previous ubatch is done, do not assign it to the device
+    auto * past = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+    ggml_set_input(past);
+    ggml_set_name(past, "attn_inp_causal_mask");
+
+    auto * q = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hparams.n_embd_head_k(il_base), ubatch.n_tokens, hparams.n_head(il_base));
+    auto * k = ggml_new_tensor_3d(ctx0, mctx_base->type_k(), hparams.n_embd_head_k(il_base), mask.n_kv, hparams.n_head_kv(il_base));
+    auto * v = ggml_new_tensor_3d(ctx0, mctx_base->type_v(), hparams.n_embd_head_v(il_base), mask.n_kv, hparams.n_head_kv(il_base));
+    if (!ggml_backend_dev_supports_op(dev, ggml_flash_attn_ext(ctx0, q, k, v, past, 1.0f, 0.0f, 0.0f))) {
+        return nullptr;
+    }
+
+    mask.raw = past;
+
+    return past;
+}
+
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
 //       once sliding-window hybrid caches are a thing.
-llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const {
+llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa(bool causal_mask) const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
@@ -4195,26 +4239,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
 
-        auto & mask = inp->self_attn_mask;
-        if (cparams.flash_attn && cparams.causal_attn && cparams.offload_kqv && !hparams.use_alibi && !mask.rows &&
-                mask.n_kv >= 16384 && ubatch.n_tokens >= 128 && sched && ggml_backend_sched_get_n_backends(sched) == 2) {
-            const uint32_t prefix = mctx_cur->get_base()->get_causal_prefix(ubatch);
-            if (prefix > 0) {
-                // Copy the common row once and broadcast it across queries on the device.
-                auto * zeros = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, prefix);
-                auto * tail  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, mask.n_kv - prefix, ubatch.n_tokens);
-                ggml_set_input(zeros);
-                ggml_set_input(tail);
-                auto * view = ggml_view_2d(ctx0, zeros, prefix, ubatch.n_tokens, 0, 0);
-                auto * full = ggml_concat(ctx0, view, tail, 0);
-                auto * backend = ggml_backend_sched_get_backend(sched, 0);
-                if (ggml_backend_supports_op(backend, full)) {
-                    ggml_backend_sched_set_tensor_backend(sched, full, backend);
-                    inp->mask_prefix = zeros;
-                    inp->mask_tail   = tail;
-                    mask.raw = full;
-                }
-            }
+        if (causal_mask) {
+            inp->mask_causal = build_attn_inp_causal_mask(mctx_cur->get_base(), inp->self_attn_mask);
         }
     }
 

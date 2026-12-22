@@ -91,6 +91,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_n_ident[s] = 0;
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
     }
@@ -442,6 +443,14 @@ public:
         return seq_pos[seq_id].size();
     }
 
+    // true if the used cells are 0 .. n-1 and each cell i holds position i of seq_id
+    bool seq_is_prefix(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_n_ident[seq_id] == used.size() && used_max_p1() == used.size();
+    }
+
     // number of cells that contain seq_id at a position >= p_min
     uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
         assert(seq_id >= 0);
@@ -689,22 +698,29 @@ private:
     //
     std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
 
+    // number of cells i of sequence s that hold position i
+    uint32_t seq_n_ident[LLAMA_MAX_SEQ] = {};
+
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
-    // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
+    // helper functions for updating `seq_pos`, `seq_n_ident` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
         GGML_UNUSED(n);
 
+        seq_n_ident[s] -= pos[i] == (llama_pos) i;
+
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
         seq_pos[s].insert({ pos[i], i });
+
+        seq_n_ident[s] += pos[i] == (llama_pos) i;
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
