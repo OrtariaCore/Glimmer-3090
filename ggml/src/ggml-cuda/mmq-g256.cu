@@ -15,14 +15,12 @@
 
 static constexpr int G256_J = G256_WJ*G256_NB*GGML_CUDA_G256_COLS;
 
-// result of the scale check of one weight tensor, keyed by its data pointer
-struct g256_weight {
-    size_t size;
-    bool   uniform;
-};
+// data pointer and size of a weight tensor, views can share the pointer
+typedef std::pair<uintptr_t, size_t> g256_range;
 
 static std::mutex                          g256_mutex;
-static std::map<uintptr_t, g256_weight>    g256_weights;
+static std::map<g256_range, bool>          g256_weights; // true if the scales are constant
+static size_t                              g256_max_size = 0; // largest size ever stored in g256_weights
 static std::atomic<uint64_t>               g256_generation{0};
 
 static int g256_env(const char * name, const int def) {
@@ -79,8 +77,8 @@ static bool g256_weight_candidate(const ggml_tensor * w) {
 
 static bool g256_weight_uniform(const ggml_tensor * w) {
     std::lock_guard<std::mutex> lock(g256_mutex);
-    const auto it = g256_weights.find((uintptr_t) w->data);
-    return it != g256_weights.end() && it->second.size == ggml_nbytes(w) && it->second.uniform;
+    const auto it = g256_weights.find({ (uintptr_t) w->data, ggml_nbytes(w) });
+    return it != g256_weights.end() && it->second;
 }
 
 void ggml_cuda_g256_check_weight(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
@@ -90,8 +88,7 @@ void ggml_cuda_g256_check_weight(ggml_backend_cuda_context & ctx, const ggml_ten
     const size_t size = ggml_nbytes(w);
     {
         std::lock_guard<std::mutex> lock(g256_mutex);
-        const auto it = g256_weights.find((uintptr_t) w->data);
-        if (it != g256_weights.end() && it->second.size == size) {
+        if (g256_weights.count({ (uintptr_t) w->data, size }) > 0) {
             return;
         }
     }
@@ -113,7 +110,8 @@ void ggml_cuda_g256_check_weight(ggml_backend_cuda_context & ctx, const ggml_ten
     GGML_LOG_DEBUG("%s: %s: %s\n", __func__, w->name, result == 0 ? "constant scales, G256" : "scales vary, no G256");
 
     std::lock_guard<std::mutex> lock(g256_mutex);
-    g256_weights[(uintptr_t) w->data] = { size, result == 0 };
+    g256_weights[{ (uintptr_t) w->data, size }] = result == 0;
+    g256_max_size = std::max(g256_max_size, size);
 }
 
 void ggml_cuda_g256_invalidate(const void * data, const size_t size) {
@@ -121,16 +119,15 @@ void ggml_cuda_g256_invalidate(const void * data, const size_t size) {
     const uintptr_t end   = begin + size;
 
     std::lock_guard<std::mutex> lock(g256_mutex);
-    auto it = g256_weights.lower_bound(begin);
-    if (it != g256_weights.begin()) {
-        const auto prev = std::prev(it);
-        if (prev->first + prev->second.size > begin) {
-            it = prev;
+    // the entries can be nested (views of a weight), so all entries that can reach begin are tested
+    auto it = g256_weights.lower_bound({ begin - std::min<uintptr_t>(begin, g256_max_size), 0 });
+    while (it != g256_weights.end() && it->first.first < end) {
+        if (it->first.first + it->first.second > begin) {
+            it = g256_weights.erase(it);
+            g256_generation++;
+        } else {
+            ++it;
         }
-    }
-    while (it != g256_weights.end() && it->first < end) {
-        it = g256_weights.erase(it);
-        g256_generation++;
     }
 }
 
