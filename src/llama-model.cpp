@@ -3264,6 +3264,28 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add backend sampling layers (if any)
     llm->build_sampling();
 
+    if (params.fast_topp_p > 0.0f && params.fast_topp_p < 1.0f && params.fast_topp_temp > 0.0f &&
+            llm->res->t_logits != nullptr && llm->samplers.empty() &&
+            llm->res->t_logits->type == GGML_TYPE_F32 &&
+            llm->res->t_logits->ne[2] == 1 && llm->res->t_logits->ne[3] == 1 &&
+            ggml_is_contiguous(llm->res->t_logits)) {
+        ggml_tensor * args[] = { llm->res->t_logits };
+        ggml_tensor * t_ft = ggml_custom_4d(
+            llm->ctx0, GGML_TYPE_F32,
+            514, llm->res->t_logits->ne[1], 1, 1,
+            args, 1, nullptr, GGML_N_TASKS_MAX,
+            const_cast<char *>("ggml_internal_fast_topp"));
+        struct {
+            float   temp;
+            float   top_p;
+            int32_t min_keep;
+        } ft_params = { params.fast_topp_temp, params.fast_topp_p, params.fast_topp_min_keep };
+        static_assert(sizeof(ft_params) == 12, "unexpected fast_topp op_params size");
+        memcpy(&t_ft->op_params[GGML_INTERNAL_OP_PARAMS], &ft_params, sizeof(ft_params));
+        llm->res->t_fast_topp = t_ft;
+        ggml_build_forward_expand(llm->gf, t_ft);
+    }
+
     // if the gguf model was converted with --sentence-transformers-dense-modules
     // there will be two additional dense projection layers
     // dense linear projections are applied after pooling

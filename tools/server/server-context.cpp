@@ -573,6 +573,7 @@ struct server_slot {
         for (int32_t s = 1; s < tree_n_seqs; ++s) {
             llama_set_sampler(ctx_tgt, s, nullptr);
         }
+        llama_set_fast_topp(ctx_tgt, 0.0f, 0.0f, 1);
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1334,6 +1335,7 @@ private:
     bool spec_argmax = true; // see LLAMA_SERVER_SPEC_ARGMAX
     bool p11_l1 = false;
     int32_t p11_l2_mode = 0;
+    bool p11_fast_topp = false;
 
     bool add_bos_token = true;
 
@@ -1575,6 +1577,8 @@ private:
             p11_l1 = env_l1 != nullptr && atoi(env_l1) != 0;
             const char * env_l2 = getenv("LLAMA_P11_L2");
             p11_l2_mode = env_l2 != nullptr ? atoi(env_l2) : 0;
+            const char * env_ft = getenv("LLAMA_P11_FAST_TOPP");
+            p11_fast_topp = env_ft != nullptr && atoi(env_ft) != 0;
         }
 
         common_params params_tgt = params_base;
@@ -2530,6 +2534,7 @@ private:
                 for (int32_t s = 1; s < slot.tree_n_seqs; ++s) {
                     llama_set_sampler(ctx_tgt, s, nullptr);
                 }
+                llama_set_fast_topp(ctx_tgt, 0.0f, 0.0f, 1);
             } else if (spec && spec_argmax && task.type != SERVER_TASK_TYPE_TTS && common_sampler_is_argmax(slot.smpl.get())) {
                 // pick the tokens of the draft rows on the backend, so their logits are not copied to the host
                 slot.smpl_argmax.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
@@ -2539,10 +2544,16 @@ private:
                 for (int32_t s = 1; s < slot.tree_n_seqs; ++s) {
                     llama_set_sampler(ctx_tgt, s, slot.smpl_argmax.get());
                 }
+                llama_set_fast_topp(ctx_tgt, 0.0f, 0.0f, 1);
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
                 for (int32_t s = 1; s < slot.tree_n_seqs; ++s) {
                     llama_set_sampler(ctx_tgt, s, nullptr);
+                }
+                if (p11_fast_topp && slots.size() == 1 && task.params.sampling.n_probs == 0 && common_sampler_can_fast_topp(slot.smpl.get())) {
+                    llama_set_fast_topp(ctx_tgt, task.params.sampling.temp, task.params.sampling.top_p, (int32_t) std::max<int32_t>(1, task.params.sampling.min_keep));
+                } else {
+                    llama_set_fast_topp(ctx_tgt, 0.0f, 0.0f, 1);
                 }
             }
 
@@ -2557,6 +2568,7 @@ private:
             }
         } else {
             slot.smpl.reset();
+            llama_set_fast_topp(ctx_tgt, 0.0f, 0.0f, 1);
         }
 
         // the per-request limit takes priority over the global one
@@ -5540,7 +5552,11 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                if (p11_fast_topp && slot.task->params.sampling.n_probs == 0 && llama_get_fast_topp_ith(slot.ctx_tgt, tok_idx) != nullptr) {
+                    id = common_sampler_sample_fast_topp(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                } else {
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                }
             }
 
             slot.i_batch = -1;
@@ -5613,20 +5629,27 @@ private:
                 int32_t cur_node = -1;
                 while (true) {
                     const int32_t row_idx = cur_node < 0 ? spec_i_batch[0] : spec_i_batch[cur_node + 1];
-                    const llama_token id  = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, row_idx - off);
-
-                    // capture output probs before accept/next sample overwrites sampler candidates
+                    llama_token id = LLAMA_TOKEN_NULL;
                     completion_token_output res_tok;
-                    res_tok.tok          = id;
-                    res_tok.text_to_send = common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
-                    res_tok.prob         = 1.0f;
-                    if (slot.task->params.sampling.n_probs > 0) {
-                        populate_token_probs(slot, res_tok, slot.task->params.post_sampling_probs, params_base.special, row_idx - off);
+                    res_tok.prob = 1.0f;
+                    if (p11_fast_topp && slot.task->params.sampling.n_probs == 0 && llama_get_fast_topp_ith(slot.ctx_tgt, row_idx - off) != nullptr) {
+                        id = common_sampler_sample_fast_topp(slot.smpl.get(), slot.ctx_tgt, row_idx - off, &res_tok.prob);
+                        res_tok.tok          = id;
+                        res_tok.text_to_send = common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
                     } else {
-                        const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
-                        if (cur_p && cur_p->selected >= 0 && cur_p->selected < (int64_t) cur_p->size &&
-                                cur_p->data[cur_p->selected].id == id && cur_p->data[cur_p->selected].p > 0.0f) {
-                            res_tok.prob = cur_p->data[cur_p->selected].p;
+                        id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, row_idx - off);
+
+                        // capture output probs before accept/next sample overwrites sampler candidates
+                        res_tok.tok          = id;
+                        res_tok.text_to_send = common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
+                        if (slot.task->params.sampling.n_probs > 0) {
+                            populate_token_probs(slot, res_tok, slot.task->params.post_sampling_probs, params_base.special, row_idx - off);
+                        } else {
+                            const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                            if (cur_p && cur_p->selected >= 0 && cur_p->selected < (int64_t) cur_p->size &&
+                                    cur_p->data[cur_p->selected].id == id && cur_p->data[cur_p->selected].p > 0.0f) {
+                                res_tok.prob = cur_p->data[cur_p->selected].p;
+                            }
                         }
                     }
 
@@ -5761,6 +5784,22 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else if (p11_fast_topp && !use_rejection && slot.task->params.sampling.n_probs == 0 && llama_get_fast_topp_ith(slot.ctx_tgt, spec_i_batch[0]) != nullptr) {
+                    accepted.reserve(spec_i_batch.size());
+                    size_t i = 0;
+                    for (; i < slot.spec_draft.size(); ++i) {
+                        const llama_token id = common_sampler_sample_fast_topp(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[i]);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        accepted.push_back(id);
+                        if (slot.spec_draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < slot.spec_draft.size())) {
+                            break;
+                        }
+                    }
+                    if (i == slot.spec_draft.size()) {
+                        const llama_token id = common_sampler_sample_fast_topp(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[i]);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        accepted.push_back(id);
+                    }
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }

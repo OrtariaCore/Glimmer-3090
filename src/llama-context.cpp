@@ -441,6 +441,14 @@ llama_context::llama_context(
     }
 
     {
+        const char * LLAMA_P11_FAST_TOPP = getenv("LLAMA_P11_FAST_TOPP");
+        p11_fast_topp = LLAMA_P11_FAST_TOPP ? (atoi(LLAMA_P11_FAST_TOPP) != 0) : false;
+        if (p11_fast_topp && model.arch != LLM_ARCH_DFLASH) {
+            LLAMA_LOG_INFO("%s: LLAMA_P11_FAST_TOPP enabled (GPU exact top-p candidate extraction)\n", __func__);
+        }
+    }
+
+    {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -1404,6 +1412,66 @@ float * llama_context::get_logits_ith(int32_t i) {
 
         const int64_t j = output_resolve_row(i);
         return logits.data + j*model.vocab.n_tokens();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+#ifndef NDEBUG
+        GGML_ABORT("fatal error");
+#else
+        return nullptr;
+#endif
+    }
+}
+
+void llama_context::set_fast_topp(float temp, float top_p, int32_t min_keep) {
+    if (!p11_fast_topp || !(temp > 0.0f) || !(top_p > 0.0f) || !(top_p < 1.0f)) {
+        fast_topp_temp     = 0.0f;
+        fast_topp_p        = 0.0f;
+        fast_topp_min_keep = 1;
+        return;
+    }
+    fast_topp_temp     = temp;
+    fast_topp_p        = top_p;
+    fast_topp_min_keep = min_keep > 1 ? min_keep : 1;
+}
+
+const float * llama_context::get_fast_topp_ith(int32_t i) {
+    if (!fast_topp_active || fast_topp_buf.empty()) {
+        return nullptr;
+    }
+    output_reorder();
+    try {
+        const int64_t j = output_resolve_row(i);
+        constexpr int64_t ft_stride = 514;
+        if ((size_t) ((j + 1) * ft_stride) > fast_topp_buf.size()) {
+            return nullptr;
+        }
+        return fast_topp_buf.data() + j * ft_stride;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid fast_topp id %d, reason: %s\n", __func__, i, err.what());
+        return nullptr;
+    }
+}
+
+float * llama_context::fetch_logits_ith(int32_t i) {
+    output_reorder();
+    try {
+        if (logits.data == nullptr) {
+            throw std::runtime_error("no logits");
+        }
+        const int64_t j = output_resolve_row(i);
+        const int64_t n_vocab = model.vocab.n_tokens();
+        float * dst = logits.data + j * n_vocab;
+        if (fast_topp_logits_skipped && last_t_logits != nullptr && j < last_t_logits_n_outputs) {
+            const int64_t raw_j = fast_topp_raw_row.empty() ? j : (int64_t) fast_topp_raw_row[j];
+            if (raw_j < 0 || raw_j >= last_t_logits_n_outputs) {
+                throw std::runtime_error("invalid raw row for fast_topp fallback");
+            }
+            ggml_backend_tensor_get(
+                last_t_logits, dst,
+                (size_t) raw_j * (size_t) n_vocab * sizeof(float),
+                (size_t) n_vocab * sizeof(float));
+        }
+        return dst;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -2611,6 +2679,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    fast_topp_active         = false;
+    fast_topp_logits_skipped = false;
+    last_t_logits            = nullptr;
+    last_t_logits_n_outputs  = 0;
+    fast_topp_raw_row.clear();
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2672,6 +2746,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
+    }
+
+    if (fast_topp_p > 0.0f && fast_topp_p < 1.0f && fast_topp_temp > 0.0f && n_outputs_all > 0) {
+        constexpr size_t ft_stride = 514;
+        fast_topp_buf.resize((size_t) n_outputs_all * ft_stride);
     }
 
     int64_t n_outputs_prev = 0;
@@ -2780,8 +2859,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
+        auto * t_fast_topp = res->get_fast_topp();
+        const bool do_fast_topp =
+            t_fast_topp != nullptr && n_outputs > 0 &&
+            fast_topp_p > 0.0f && fast_topp_p < 1.0f && fast_topp_temp > 0.0f &&
+            needs_raw_logits(ubatch, sampling.samplers);
+        const bool skip_logits_d2h =
+            do_fast_topp &&
+            n_outputs_prev == 0 &&
+            n_outputs == n_outputs_all &&
+            n_tokens_prev + ubatch.n_tokens == n_tokens_all &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            logits.data != nullptr && t_logits != nullptr;
+
+        if (do_fast_topp) {
+            constexpr int64_t ft_stride = 514;
+            GGML_ASSERT((size_t) ((n_outputs_prev + n_outputs) * ft_stride) <= fast_topp_buf.size());
+            ggml_backend_t backend_ft = ggml_backend_sched_get_tensor_backend(sched.get(), t_fast_topp);
+            GGML_ASSERT(backend_ft != nullptr);
+            ggml_backend_tensor_get_async(
+                backend_ft, t_fast_topp,
+                fast_topp_buf.data() + n_outputs_prev * ft_stride,
+                0, (size_t) n_outputs * ft_stride * sizeof(float));
+            fast_topp_active = true;
+            if (skip_logits_d2h) {
+                last_t_logits            = t_logits;
+                last_t_logits_n_outputs  = n_outputs;
+                fast_topp_logits_skipped = true;
+                fast_topp_raw_row.resize(n_outputs);
+                for (int32_t r = 0; r < (int32_t) n_outputs; ++r) {
+                    fast_topp_raw_row[r] = r;
+                }
+            }
+        }
+
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (!skip_logits_d2h && logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3198,9 +3311,21 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && !fast_topp_logits_skipped) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
+            }
+        }
+
+        if (fast_topp_active && !fast_topp_buf.empty()) {
+            constexpr uint64_t ft_stride = 514;
+            if ((i0 + 1) * ft_stride <= fast_topp_buf.size() && (i1 + 1) * ft_stride <= fast_topp_buf.size()) {
+                for (uint64_t k = 0; k < ft_stride; ++k) {
+                    std::swap(fast_topp_buf[i0*ft_stride + k], fast_topp_buf[i1*ft_stride + k]);
+                }
+            }
+            if (i0 < fast_topp_raw_row.size() && i1 < fast_topp_raw_row.size()) {
+                std::swap(fast_topp_raw_row[i0], fast_topp_raw_row[i1]);
             }
         }
 
@@ -3412,7 +3537,12 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
+    const bool save_fast_topp_reserving = fast_topp_reserving;
+    if (p11_fast_topp && fast_topp_p == 0.0f && model.arch != LLM_ARCH_DFLASH) {
+        fast_topp_reserving = true;
+    }
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    fast_topp_reserving = save_fast_topp_reserving;
 
     res->reset();
 
@@ -3480,6 +3610,9 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
+        /*.fast_topp_temp     =*/ fast_topp_reserving ? 1.0f  : fast_topp_temp,
+        /*.fast_topp_p        =*/ fast_topp_reserving ? 0.95f : fast_topp_p,
+        /*.fast_topp_min_keep =*/ fast_topp_reserving ? 1     : fast_topp_min_keep,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
@@ -5200,6 +5333,22 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+void llama_set_fast_topp(llama_context * ctx, float temp, float top_p, int32_t min_keep) {
+    ctx->set_fast_topp(temp, top_p, min_keep);
+}
+
+const float * llama_get_fast_topp_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_fast_topp_ith(i);
+}
+
+float * llama_fetch_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->fetch_logits_ith(i);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

@@ -856,6 +856,114 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
 }
 
+bool common_sampler_can_fast_topp(const struct common_sampler * gsmpl) {
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget) {
+        return false;
+    }
+
+    const auto & p = gsmpl->params;
+    if (p.reasoning_control || p.n_probs != 0) {
+        return false;
+    }
+    if (!(p.temp > 0.0f) || !std::isfinite(p.temp)) {
+        return false;
+    }
+    if (!(p.top_p > 0.0f) || !(p.top_p < 1.0f)) {
+        return false;
+    }
+    if (p.top_k > 0 || p.min_p > 0.0f || p.typ_p < 1.0f || p.xtc_probability > 0.0f) {
+        return false;
+    }
+    if (p.dry_multiplier != 0.0f || p.mirostat != 0) {
+        return false;
+    }
+    if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) {
+        return false;
+    }
+    if (!p.logit_bias.empty() || p.adaptive_target >= 0.0f || p.top_n_sigma >= 0.0f || p.dynatemp_range != 0.0f) {
+        return false;
+    }
+
+    bool has_top_p = false;
+    bool seen_temp = false;
+    for (const auto type : p.samplers) {
+        if (type == COMMON_SAMPLER_TYPE_TEMPERATURE) {
+            seen_temp = true;
+        } else if (type == COMMON_SAMPLER_TYPE_TOP_P) {
+            // when temp != 1.0, fast-topp applies temp before top-p
+            if (p.temp != 1.0f && !seen_temp) {
+                return false;
+            }
+            has_top_p = true;
+        } else if (type == COMMON_SAMPLER_TYPE_ADAPTIVE_P || type == COMMON_SAMPLER_TYPE_INFILL) {
+            return false;
+        }
+    }
+    if (!has_top_p) {
+        return false;
+    }
+
+    const int n_smpl = llama_sampler_chain_n(gsmpl->chain);
+    if (n_smpl <= 0) {
+        return false;
+    }
+    const llama_sampler * last = llama_sampler_chain_get(gsmpl->chain, n_smpl - 1);
+    if (!last || std::strcmp(llama_sampler_name(last), "dist") != 0) {
+        return false;
+    }
+
+    // covers user logit bias and model suppress tokens
+    for (int i = 0; i < n_smpl; ++i) {
+        if (std::strcmp(llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i)), "logit-bias") == 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+llama_token common_sampler_sample_fast_topp(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob) {
+    llama_synchronize(ctx);
+
+    const float * ft = llama_get_fast_topp_ith(ctx, idx);
+    if (ft != nullptr && ft[1] == 0.0f && ft[0] >= 1.0f) {
+        const auto tm = gsmpl->tm();
+        const int n = (int) ft[0];
+        const int n_smpl = llama_sampler_chain_n(gsmpl->chain);
+        llama_sampler * dist_smpl = n_smpl > 0 ? llama_sampler_chain_get(gsmpl->chain, n_smpl - 1) : nullptr;
+        if (n >= 1 && n <= 256 && dist_smpl != nullptr && std::strcmp(llama_sampler_name(dist_smpl), "dist") == 0) {
+            llama_token_data cands[256];
+            for (int k = 0; k < n; ++k) {
+                uint32_t id_bits = 0;
+                std::memcpy(&id_bits, &ft[2 + 2 * k], sizeof(id_bits));
+                cands[k] = llama_token_data{ (llama_token) id_bits, ft[2 + 2 * k + 1], 0.0f };
+            }
+            llama_token_data_array arr = { cands, (size_t) n, -1, true };
+            llama_sampler_apply(dist_smpl, &arr);
+            if (arr.selected >= 0 && arr.selected < (int64_t) arr.size) {
+                if (out_prob != nullptr) {
+                    *out_prob = arr.data[arr.selected].p;
+                }
+                return arr.data[arr.selected].id;
+            }
+        }
+    }
+
+    if (ft != nullptr) {
+        llama_fetch_logits_ith(ctx, idx);
+    }
+    const llama_token id = common_sampler_sample(gsmpl, ctx, idx);
+    if (out_prob != nullptr) {
+        *out_prob = 1.0f;
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
+        if (cur_p && cur_p->selected >= 0 && cur_p->selected < (int64_t) cur_p->size &&
+                cur_p->data[cur_p->selected].id == id && cur_p->data[cur_p->selected].p > 0.0f) {
+            *out_prob = cur_p->data[cur_p->selected].p;
+        }
+    }
+    return id;
+}
+
 bool common_sampler_is_argmax(const struct common_sampler * gsmpl) {
     const auto & p = gsmpl->params;
 

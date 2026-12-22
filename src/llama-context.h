@@ -86,6 +86,10 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    void          set_fast_topp(float temp, float top_p, int32_t min_keep);
+    const float * get_fast_topp_ith(int32_t i);
+    float *       fetch_logits_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -432,6 +436,18 @@ private:
     ggml_backend_sched_ptr sched_inject;
     ggml_backend_sched_t   sched_last = nullptr;
     bool p11_l1 = false;
+    bool p11_fast_topp = false;
+
+    float   fast_topp_temp     = 0.0f;
+    float   fast_topp_p        = 0.0f;
+    int32_t fast_topp_min_keep = 1;
+    bool    fast_topp_reserving = false;
+    bool    fast_topp_active   = false;
+    bool    fast_topp_logits_skipped = false;
+    std::vector<float>   fast_topp_buf;
+    std::vector<int32_t> fast_topp_raw_row;
+    ggml_tensor * last_t_logits           = nullptr;
+    int32_t       last_t_logits_n_outputs = 0;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

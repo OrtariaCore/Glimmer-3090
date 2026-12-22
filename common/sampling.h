@@ -58,6 +58,12 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // true if the chain only picks the token with the largest logit, so a backend argmax gives the same token
 bool common_sampler_is_argmax(const struct common_sampler * gsmpl);
 
+// true if the chain is equivalent to exact top-p + temp + dist and eligible for GPU fast top-p extraction
+bool common_sampler_can_fast_topp(const struct common_sampler * gsmpl);
+
+// sample from GPU fast top-p candidates when available, falling back to full 1-row D2H logits otherwise
+llama_token common_sampler_sample_fast_topp(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob = nullptr);
+
 // extended sampling implementation:
 //
 // - set logits
