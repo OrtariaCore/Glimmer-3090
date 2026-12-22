@@ -399,6 +399,8 @@ bool ggml_cuda_flash_attn_ext_int8_supported(const int cc, const ggml_tensor * d
     static const bool enabled  = fa8_env("GGML_CUDA_FATTN_INT8", 1) != 0;
     static const int  min_cols = fa8_env("GGML_CUDA_FATTN_INT8_MIN_COLS", 256);
     static const int  min_kv   = fa8_env("GGML_CUDA_FATTN_INT8_MIN_KV", 4096);
+    // longer context: a needle was lost at 1M tokens and the cause is not known, set a larger value to use INT8 there
+    static const int  max_kv   = fa8_env("GGML_CUDA_FATTN_INT8_MAX_KV", 262144);
 
     // only measured on GA10x
     if (!enabled || cc != GGML_CUDA_CC_AMPERE_GA10X || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
@@ -409,6 +411,9 @@ bool ggml_cuda_flash_attn_ext_int8_supported(const int cc, const ggml_tensor * d
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+    if (ggml_cuda_flash_attn_ext_kv_size(dst) > max_kv) {
+        return false;
+    }
     if (!ggml_flash_attn_ext_has_causal_mask(dst) || dst->src[4] || dst->src[5] || dst->src[6] || dst->src[7] ||
             ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
         return false;

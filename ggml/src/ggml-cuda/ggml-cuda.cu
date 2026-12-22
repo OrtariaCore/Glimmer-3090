@@ -2941,6 +2941,9 @@ static void ggml_cuda_g256_check_graph(ggml_backend_cuda_context * cuda_ctx, con
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            ggml_cuda_g256_check_context(*cuda_ctx, node);
+        }
         if (node->op != GGML_OP_MUL_MAT) {
             continue;
         }

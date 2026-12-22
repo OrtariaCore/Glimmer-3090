@@ -274,7 +274,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
@@ -295,7 +295,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
-    if (up->op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(x_up, y, gate->src[0], glu, ggml_prec_get_src(up, 1), cc)) {
+    if (up->op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(ctx, x_up, y, gate->src[0], glu, ggml_prec_get_src(up, 1))) {
         return true;
     }
 
@@ -2415,7 +2415,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+            if (ggml_cuda_should_fuse_mul_mat_q(*cuda_ctx, up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -2424,7 +2424,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
-                if (op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(src0, src1, gate->src[0], glu, ggml_prec_get_src(up, 1), ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                if (op == GGML_OP_MUL_MAT && ggml_cuda_should_use_g256(*cuda_ctx, src0, src1, gate->src[0], glu, ggml_prec_get_src(up, 1))) {
                     ggml_cuda_mul_mat_g256(*cuda_ctx, src0, src1, glu, &fusion_data);
                 } else {
                     ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);

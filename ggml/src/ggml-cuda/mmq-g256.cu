@@ -1,6 +1,7 @@
 #include "mmq-g256.cuh"
 #include "common-arch.cuh"
 #include "dequantize.cuh"
+#include "fattn.cuh"
 #include "mm.cuh"
 
 #include <atomic>
@@ -39,6 +40,12 @@ static bool g256_enabled() {
 // below this number of src1 columns the other quantized paths are faster
 static int64_t g256_min_cols() {
     static const int64_t n = g256_env("GGML_CUDA_G256_MIN_COLS", 64);
+    return n;
+}
+
+// longer context: a needle was lost at 1M tokens and the cause is not known, set a larger value to use G256 there
+static int64_t g256_max_kv() {
+    static const int64_t n = g256_env("GGML_CUDA_G256_MAX_KV", 262144);
     return n;
 }
 
@@ -132,14 +139,18 @@ void ggml_cuda_g256_invalidate(const void * data, const size_t size) {
     }
 }
 
+void ggml_cuda_g256_check_context(ggml_backend_cuda_context & ctx, const ggml_tensor * fa) {
+    ctx.g256_disabled = ctx.g256_disabled || ggml_cuda_flash_attn_ext_kv_size(fa) > g256_max_kv();
+}
+
 uint64_t ggml_cuda_g256_generation() {
     return g256_generation;
 }
 
 bool ggml_cuda_should_use_g256(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst,
-        const ggml_prec prec_src1, const int cc) {
-    if (!g256_supported(cc) || !g256_weight_candidate(src0) || src0->ne[1] < G256_MIN_ROWS || !g256_weight_uniform(src0)) {
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate,
+        const ggml_tensor * dst, const ggml_prec prec_src1) {
+    if (ctx.g256_disabled || !g256_supported(ggml_cuda_info().devices[ctx.device].cc) || !g256_weight_candidate(src0) || src0->ne[1] < G256_MIN_ROWS || !g256_weight_uniform(src0)) {
         return false;
     }
     if (gate && (!g256_weight_candidate(gate) || !g256_weight_uniform(gate) ||

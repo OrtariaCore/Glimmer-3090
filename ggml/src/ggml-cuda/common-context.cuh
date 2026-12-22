@@ -194,6 +194,8 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    bool g256_disabled = false; // see ggml_cuda_g256_check_context
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

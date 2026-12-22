@@ -57,7 +57,8 @@ bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, in
 // MMQ variant for Q4_K weights with one scale and min per block, see mmq-g256.cuh.
 // gate: second weight of a fused gate/up/GLU, then dst is the GLU output. prec_src1: the src1 precision requested by the MUL_MATs.
 bool ggml_cuda_should_use_g256(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate, const ggml_tensor * dst, ggml_prec prec_src1, int cc);
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate,
+        const ggml_tensor * dst, ggml_prec prec_src1);
 
 void ggml_cuda_mul_mat_g256(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -65,6 +66,8 @@ void ggml_cuda_mul_mat_g256(
 
 // Reads all blocks of a weight once and remembers if G256 can use it. Must not run in a CUDA graph capture.
 void ggml_cuda_g256_check_weight(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
+// Disables G256 for a backend context if the KV cache of this FLASH_ATTN_EXT is larger than GGML_CUDA_G256_MAX_KV.
+void ggml_cuda_g256_check_context(ggml_backend_cuda_context & ctx, const ggml_tensor * fa);
 // Forgets the result for all weights in this memory range, call on every write.
 void ggml_cuda_g256_invalidate(const void * data, size_t size);
 // Changes when a result is forgotten.

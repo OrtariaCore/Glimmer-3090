@@ -1230,6 +1230,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return kernel;
 }
 
+int64_t ggml_cuda_flash_attn_ext_kv_size(const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    return K->view_src ? std::max(K->ne[1], K->view_src->ne[1]) : K->ne[1];
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
