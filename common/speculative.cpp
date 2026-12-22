@@ -1020,6 +1020,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
+    bool prepared_inject = false;
 
     // when positive, use SWA Bounded Replay
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
@@ -1221,6 +1222,8 @@ public:
             return true;
         }
 
+        prepared_inject = false;
+
         // Target prefill may contain token IDs or multimodal embeddings. Both
         // produce the target-layer features used to seed the draft KV cache, so
         // embeddings are injected too, except the pinned ones skipped below.
@@ -1361,9 +1364,20 @@ public:
         const int32_t n_eff = do_pad ? pad_to : n_rows;
 
         if (use_dev_features) {
-            batch_inject.clear();
+            bool reuse = prepared_inject && batch_inject.size() == n_eff && seq_id == 0;
+            prepared_inject = false;
+            for (int32_t i = 0; reuse && i < n_rows; ++i) {
+                reuse = batch_inject.tokens[i].pos[0] == positions[i];
+            }
+            if (!reuse) {
+                batch_inject.clear();
+            }
             for (int32_t i = 0; i < n_eff; ++i) {
                 const int32_t   row = i < n_rows ? batch_rows[i] : batch_rows[n_rows - 1];
+                if (reuse) {
+                    batch_inject.tokens[i].embd_row = row;
+                    continue;
+                }
                 const llama_pos p   = i < n_rows ? positions[i]  : positions[n_rows - 1] + (i - n_rows + 1);
                 const llama_pos pos_arr[4] = { p, p, p, 0 };
                 batch_inject.add_embd_row(row, pos_arr, seq_id, false);
@@ -1783,6 +1797,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    bool prepared_block = false;
+
+    bool prepare_tree(llama_pos pos0, int32_t n_rows) {
+        if (!use_dev_features || n_seq != 1 || n_rows != params.n_max + 1 || n_rows != 16) {
+            return false;
+        }
+        batch_inject.clear();
+        batch.clear();
+        for (int32_t i = 0; i < n_rows; ++i) {
+            const llama_pos p = pos0 + i;
+            const llama_pos pos[4] = { p, p, p, 0 };
+            batch_inject.add_embd_row(0, pos, 0, false);
+            batch.add(mask_token_id, p, 0, false);
+        }
+        prepared_inject = true;
+        prepared_block = true;
+        return true;
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -1817,6 +1850,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            prepared_block = false;
+            prepared_inject = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1825,7 +1860,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        batch.clear();
+        const bool reuse = prepared_block && dparams[0].drafting && batch.size() == params.n_max + 1;
+        prepared_block = false;
+        if (!reuse) {
+            batch.clear();
+        }
 
         // build one batch holding every drafting sequence's noise block into a single decode
         // record where each block starts and its size
@@ -1844,10 +1883,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
-            i_block_beg[seq_id] = batch.size();
+            i_block_beg[seq_id] = reuse ? 0 : batch.size();
             n_block    [seq_id] = n_block_tokens;
-            for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+            if (reuse) {
+                batch.tokens[0].id = dp.id_last;
+                for (int32_t i = 0; i < n_block_tokens; ++i) {
+                    batch.tokens[i].pos[0] = n + i;
+                }
+            } else {
+                for (int32_t i = 0; i < n_block_tokens; ++i) {
+                    batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+                }
             }
         }
 
@@ -1872,9 +1918,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1904,6 +1947,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 };
 
                 std::vector<float> lp(top_k);
+                std::vector<bool> has_child(n_tree_nodes, false);
+                tree.nodes.reserve(n_tree_nodes);
+                std::vector<heap_item> storage;
+                if (reuse) {
+                    storage.reserve(top_k * n_tree_nodes);
+                }
+                std::priority_queue<heap_item> pq(std::less<heap_item>(), std::move(storage));
+                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
                 auto compute_lp = [&](int32_t pos_idx, int32_t pred_idx) {
                     const float * row    = lattice + (size_t) (beg + pos_idx) * lattice_stride;
                     const float * scores = row + top_k + (size_t) pred_idx * top_k;
@@ -1925,14 +1977,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 };
 
-                std::priority_queue<heap_item> pq;
                 compute_lp(1, 0);
                 for (int32_t k = 0; k < top_k; ++k) {
                     pq.push({ lp[k], k, 1, k, -1 });
                 }
 
-                std::vector<bool> has_child(n_tree_nodes, false);
-                tree.nodes.reserve(n_tree_nodes);
                 int32_t n_leaves = 0;
                 while (!pq.empty() && (int32_t) tree.nodes.size() < n_tree_nodes) {
                     const heap_item it = pq.top();
@@ -2015,6 +2064,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
+            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
 
@@ -3906,6 +3957,14 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+bool common_speculative_prepare_tree(common_speculative * spec, llama_pos pos0, int32_t n_rows) {
+    if (!spec || spec->impls.size() != 1 || spec->impls.front()->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+        return false;
+    }
+    auto * impl = static_cast<common_speculative_impl_draft_dflash2 *>(spec->impls.front().get());
+    return impl->prepare_tree(pos0, n_rows);
 }
 
 bool common_speculative_process_rows(

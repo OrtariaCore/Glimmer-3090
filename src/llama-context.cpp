@@ -433,6 +433,10 @@ llama_context::llama_context(
     }
 
     {
+        const char * overlap = getenv("LLAMA_P12_R");
+        p12_r = overlap && atoi(overlap) && n_seq_max() == 1 &&
+            (model.arch == LLM_ARCH_MUSE_GLIMMER ||
+             (model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 && ctx_parent && ctx_parent->get_model().arch == LLM_ARCH_MUSE_GLIMMER));
         const char * LLAMA_P11_L1 = getenv("LLAMA_P11_L1");
         p11_l1 = LLAMA_P11_L1 ? (atoi(LLAMA_P11_L1) != 0) : false;
         if (p11_l1 && model.arch == LLM_ARCH_DFLASH) {
@@ -696,6 +700,14 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (separate_inject) {
+        size_t bytes = 0;
+        for (auto * backend : backend_ptrs) {
+            bytes += ggml_backend_sched_get_buffer_size(sched_inject.get(), backend);
+        }
+        LLAMA_LOG_INFO("%s: private injection buffers = %zu bytes, overlapped drafts = %" PRId64 "\n", __func__, bytes, n_inject_overlap);
+    }
+
     sched_inject.reset();
     sched_last = nullptr;
 
@@ -875,6 +887,8 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched_inject.reset();
     sched_last = nullptr;
+    separate_inject = false;
+    inject_pending = false;
 
     ggml_backend_sched_t sched_next = parent != nullptr
         ? ggml_backend_sched_new_child(parent->sched.get(),
@@ -888,7 +902,10 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (p11_l1 && model.arch == LLM_ARCH_DFLASH && !params.parallel) {
-        ggml_backend_sched_t sinj = ggml_backend_sched_new_child(sched.get(),
+        separate_inject = p12_r && backend_ptrs.size() == 2 && strcmp(ggml_backend_name(backend_ptrs.front()), "CUDA0") == 0;
+        ggml_backend_sched_t sinj = separate_inject
+            ? ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
+            : ggml_backend_sched_new_child(sched.get(),
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
         sched_inject.reset(sinj);
         ggml_backend_sched_set_copy_callback(sched_inject.get(), sched_copy_experts, this);
@@ -1213,6 +1230,9 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    inject_pending = false;
+    fast_topp_ready = fast_topp_active;
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -1451,17 +1471,20 @@ void llama_context::set_fast_topp(float temp, float top_p, int32_t min_keep) {
 }
 
 const float * llama_context::get_fast_topp_ith(int32_t i) {
-    if (!fast_topp_active || fast_topp_buf.empty()) {
+    if (!p12_r || !fast_topp_ready) {
+        synchronize();
+    }
+    if (!fast_topp_active || !fast_topp_buf.has_data()) {
         return nullptr;
     }
     output_reorder();
     try {
         const int64_t j = output_resolve_row(i);
         constexpr int64_t ft_stride = 514;
-        if ((size_t) ((j + 1) * ft_stride) > fast_topp_buf.size()) {
+        if ((size_t) ((j + 1) * ft_stride) > fast_topp_buf.size) {
             return nullptr;
         }
-        return fast_topp_buf.data() + j * ft_stride;
+        return fast_topp_buf.data + j * ft_stride;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid fast_topp id %d, reason: %s\n", __func__, i, err.what());
         return nullptr;
@@ -2201,7 +2224,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     llm_graph_result * & active_res   = (is_inject && sched_inject) ? gf_res_inject_active : gf_res_prev_active;
 
     // Switching between schedulers sharing the same compute/host buffer pool: sync before mutating host input tensors.
-    if (sched_last != nullptr && sched_last != active_sched) {
+    const bool prepare_draft = inject_pending && sched_last == sched_inject.get() && ubatch.token && ubatch.n_tokens == 16;
+    if (sched_last != nullptr && sched_last != active_sched && !prepare_draft) {
         synchronize();
     }
     sched_last = active_sched;
@@ -2216,6 +2240,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        if (prepare_draft) {
+            synchronize();
+        }
         active_res = nullptr;
         res->reset();
 
@@ -2260,6 +2287,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    // The draft has its own inputs. Its attention must wait for the injected KV rows.
+    if (prepare_draft && inject_pending) {
+        ++n_inject_overlap;
+        ggml_backend_event_wait(backend_ptrs.front(), cparams.ctx_other->ev_layer_inp_read.get());
+        inject_pending = false;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, active_sched);
@@ -2665,6 +2699,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    fast_topp_ready          = false;
     fast_topp_active         = false;
     fast_topp_logits_skipped = false;
     last_t_logits            = nullptr;
@@ -2734,9 +2769,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
-    if (fast_topp_p > 0.0f && fast_topp_p < 1.0f && fast_topp_temp > 0.0f && n_outputs_all > 0) {
+    if (!p12_r && fast_topp_p > 0.0f && fast_topp_p < 1.0f && fast_topp_temp > 0.0f && n_outputs_all > 0) {
         constexpr size_t ft_stride = 514;
-        fast_topp_buf.resize((size_t) n_outputs_all * ft_stride);
+        fast_topp_host.resize((size_t) n_outputs_all * ft_stride);
+        fast_topp_buf = {fast_topp_host.data(), fast_topp_host.size()};
     }
 
     int64_t n_outputs_prev = 0;
@@ -2860,14 +2896,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (do_fast_topp) {
             constexpr int64_t ft_stride = 514;
-            GGML_ASSERT((size_t) ((n_outputs_prev + n_outputs) * ft_stride) <= fast_topp_buf.size());
+            GGML_ASSERT((size_t) ((n_outputs_prev + n_outputs) * ft_stride) <= fast_topp_buf.size);
             ggml_backend_t backend_ft = ggml_backend_sched_get_tensor_backend(sched.get(), t_fast_topp);
             GGML_ASSERT(backend_ft != nullptr);
             ggml_backend_tensor_get_async(
                 backend_ft, t_fast_topp,
-                fast_topp_buf.data() + n_outputs_prev * ft_stride,
+                fast_topp_buf.data + n_outputs_prev * ft_stride,
                 0, (size_t) n_outputs * ft_stride * sizeof(float));
             fast_topp_active = true;
+            fast_topp_ready = false;
             if (skip_logits_d2h) {
                 last_t_logits            = t_logits;
                 last_t_logits_n_outputs  = n_outputs;
@@ -3023,6 +3060,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
+            inject_pending = separate_inject && sched_last == sched_inject.get() && inject_backend == backend_ptrs.front() &&
+                ggml_backend_sched_get_n_splits(sched_last) == 1;
         } else {
             synchronize();
         }
@@ -3142,9 +3181,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         output_ids.resize(n_batch);
     }
 
+    // Use the device's host allocation so the candidate copy can run during CPU batch preparation.
+    const size_t n_fast_topp = p12_r && p11_fast_topp && fast_topp_p > 0.0f ? 514 * n_outputs_max : 0;
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count + n_fast_topp) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
@@ -3195,6 +3236,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
     offset += embd_nextn.size * sizeof(float);
+
+    if (p12_r) {
+        fast_topp_buf = {(float *) (base + offset), n_fast_topp};
+        offset += n_fast_topp * sizeof(float);
+    }
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
@@ -3303,11 +3349,11 @@ void llama_context::output_reorder() {
             }
         }
 
-        if (fast_topp_active && !fast_topp_buf.empty()) {
+        if (fast_topp_active && fast_topp_buf.has_data()) {
             constexpr uint64_t ft_stride = 514;
-            if ((i0 + 1) * ft_stride <= fast_topp_buf.size() && (i1 + 1) * ft_stride <= fast_topp_buf.size()) {
+            if ((i0 + 1) * ft_stride <= fast_topp_buf.size && (i1 + 1) * ft_stride <= fast_topp_buf.size) {
                 for (uint64_t k = 0; k < ft_stride; ++k) {
-                    std::swap(fast_topp_buf[i0*ft_stride + k], fast_topp_buf[i1*ft_stride + k]);
+                    std::swap(fast_topp_buf.data[i0*ft_stride + k], fast_topp_buf.data[i1*ft_stride + k]);
                 }
             }
             if (i0 < fast_topp_raw_row.size() && i1 < fast_topp_raw_row.size()) {
@@ -3421,6 +3467,10 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 bool llama_context::use_inject_arena(const llama_ubatch * ubatch) const {
+    // Keep prompt batches out of the small private injection buffer.
+    if (separate_inject) {
+        return ubatch && ubatch->n_tokens == 16 && ubatch->embd_row && n_outputs == 0;
+    }
     return p11_l1 && ubatch != nullptr && n_outputs == 0 && (ubatch->embd != nullptr || ubatch->embd_row != nullptr);
 }
 
@@ -4753,6 +4803,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
         }
     }
+    if (separate_inject && sched_inject) {
+        for (auto * backend : backend_ptrs) {
+            auto * buft = ggml_backend_sched_get_buffer_type(sched_inject.get(), backend);
+            ret[buft].compute += ggml_backend_sched_get_buffer_size(sched_inject.get(), backend);
+        }
+    }
     return ret;
 }
 
@@ -5326,8 +5382,6 @@ void llama_set_fast_topp(llama_context * ctx, float temp, float top_p, int32_t m
 }
 
 const float * llama_get_fast_topp_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
-
     return ctx->get_fast_topp_ith(i);
 }
 

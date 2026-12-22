@@ -436,6 +436,11 @@ private:
     ggml_backend_sched_t   sched_last = nullptr;
     bool p11_l1 = false;
     bool p11_fast_topp = false;
+    bool p12_r = false;
+    bool separate_inject = false;
+    bool inject_pending = false;
+    bool fast_topp_ready = false;
+    int64_t n_inject_overlap = 0;
 
     float   fast_topp_temp     = 0.0f;
     float   fast_topp_p        = 0.0f;
@@ -443,7 +448,8 @@ private:
     bool    fast_topp_reserving = false;
     bool    fast_topp_active   = false;
     bool    fast_topp_logits_skipped = false;
-    std::vector<float>   fast_topp_buf;
+    std::vector<float>   fast_topp_host;
+    buffer_view<float>   fast_topp_buf = {nullptr, 0};
     std::vector<int32_t> fast_topp_raw_row;
     ggml_tensor * last_t_logits           = nullptr;
     int32_t       last_t_logits_n_outputs = 0;

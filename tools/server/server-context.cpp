@@ -376,6 +376,7 @@ struct server_slot {
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
+    bool spec_tree_prepared = false;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
@@ -549,6 +550,7 @@ struct server_slot {
             spec_draft.clear();
             spec_tree.clear();
             spec_tree_mask.clear();
+            spec_tree_prepared = false;
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -1336,6 +1338,7 @@ private:
     bool p11_l1 = false;
     int32_t p11_l2_mode = 0;
     bool p11_fast_topp = false;
+    bool p12_r = false;
 
     bool add_bos_token = true;
 
@@ -1577,6 +1580,8 @@ private:
             p11_l1 = env_l1 != nullptr && atoi(env_l1) != 0;
             const char * env_l2 = getenv("LLAMA_P11_L2");
             p11_l2_mode = env_l2 != nullptr ? atoi(env_l2) : 0;
+            const char * env_r = getenv("LLAMA_P12_R");
+            p12_r = env_r && atoi(env_r) && p11_l1 && p11_l2_mode == 2 && params_base.n_parallel == 1;
             const char * env_ft = getenv("LLAMA_P11_FAST_TOPP");
             p11_fast_topp = env_ft != nullptr && atoi(env_ft) != 0;
         }
@@ -4417,7 +4422,10 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (!slot.spec_tree_prepared || slot.spec_prompt.size() != (size_t) slot.prompt.n_tokens()) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
+                        slot.spec_tree_prepared = false;
 
                         const int32_t spec_n_max = common_speculative_n_max(spec.get());
                         const bool tree_common_ok =
@@ -5271,6 +5279,7 @@ private:
             victim->spec_draft.clear();
             victim->spec_tree.clear();
             victim->spec_tree_mask.clear();
+            victim->spec_tree_prepared = false;
             victim->spec_draft_q.clear();
             victim->spec_i_batch.clear();
             victim->spec_ckpt.clear();
@@ -5347,6 +5356,14 @@ private:
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
+                if (p12_r && tree_mask_ptr && !slots[0].prompt.tokens.has_mtmd) {
+                    auto & slot = slots[0];
+                    if (common_speculative_prepare_tree(spec.get(), slot.prompt.tokens.pos_next() - 1, tree_mask_n)) {
+                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_prompt.reserve(slot.spec_prompt.size() + tree_mask_n);
+                        slot.spec_tree_prepared = true;
+                    }
+                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5680,7 +5697,7 @@ private:
                 const llama_pos pos_keep_end = pos0 + (llama_pos) accepted_rows.size();
 
                 // Recover the exact KV cells of the accepted path on ctx_tgt
-                {
+                auto prune = [&]() {
                     auto * mem_tgt = llama_get_memory(ctx_tgt);
                     if (slot.tree_n_seqs == 1) {
                         // L2b: prune rejected cells from the 1-seq tree ubatch in place
@@ -5705,22 +5722,28 @@ private:
                             llama_memory_seq_cp(mem_tgt, seq_win, s, pos0, pos_keep_end);
                         }
                     }
-                }
+                };
 
-                // Inject ONLY the target features of the accepted path into ctx_dft
-                {
+                bool ok = false;
+                auto inject = [&]() {
                     const int32_t pad_to = p11_l1 ? (int32_t) (n_draft + 1) : 0;
-                    bool ok = true;
-                    queue_tasks.yield_to_queue([&]() {
-                        ok = common_speculative_process_rows(
-                                spec.get(), slot.id,
-                                accepted_rows.data(), accepted_positions.data(),
-                                (int32_t) accepted_rows.size(), pad_to);
-                    });
-                    if (!ok) {
-                        SRV_ERR("%s", "failed to inject accepted tree path into draft context\n");
-                        throw std::runtime_error("failed to inject accepted tree path into draft context");
-                    }
+                    ok = common_speculative_process_rows(
+                            spec.get(), slot.id,
+                            accepted_rows.data(), accepted_positions.data(),
+                            (int32_t) accepted_rows.size(), pad_to);
+                };
+
+                if (slot.spec_tree_prepared) {
+                    // Device features are independent of the target KV metadata.
+                    inject();
+                    prune();
+                } else {
+                    prune();
+                    queue_tasks.yield_to_queue(inject);
+                }
+                if (!ok) {
+                    SRV_ERR("%s", "failed to inject accepted tree path into draft context\n");
+                    throw std::runtime_error("failed to inject accepted tree path into draft context");
                 }
 
                 common_speculative_accept(spec.get(), slot.id, (uint16_t) n_accepted);
@@ -5738,6 +5761,9 @@ private:
                 }
 
                 slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                if (slot.spec_tree_prepared) {
+                    slot.spec_prompt.insert(slot.spec_prompt.end(), ids.begin(), ids.end() - 1);
+                }
                 slot.sampled = ids.back();
 
                 for (size_t i = 0; i < outputs.size(); ++i) {
