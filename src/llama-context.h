@@ -88,7 +88,6 @@ struct llama_context {
 
     void          set_fast_topp(float temp, float top_p, int32_t min_keep);
     const float * get_fast_topp_ith(int32_t i);
-    float *       fetch_logits_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);

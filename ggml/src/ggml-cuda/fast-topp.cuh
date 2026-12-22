@@ -54,7 +54,7 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
     const float * row = logits + (size_t) row_idx * (size_t) V;
     float       * out = dst    + (size_t) row_idx * (size_t) GGML_FAST_TOPP_STRIDE;
 
-    if (V <= 0 || !(temp > 0.0f) || !(top_p > 0.0f) || !(top_p < 1.0f)) {
+    if (V <= 0 || V > 1000000 || temp != 1.0f || !(top_p > 0.0f) || !(top_p < 1.0f)) {
         if (tid == 0) {
             out[0] = 0.0f;
             out[1] = 1.0f;
@@ -66,6 +66,7 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
     __shared__ double  s_dsum[8];
     __shared__ float   s_max;
     __shared__ double  s_sum_exp;
+    __shared__ double  s_err[8];
     __shared__ int32_t s_count;
     __shared__ int32_t s_bad;
     __shared__ int32_t s_n_kept;
@@ -96,7 +97,7 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
         s_warp[warp] = local_max;
     }
     if (local_bad) {
-        s_bad = 1;
+        atomicExch(&s_bad, 1);
     }
     __syncthreads();
 
@@ -123,11 +124,15 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
     constexpr float thresh2 = -6.0f;
 
     double local_sum = 0.0;
+    double local_err = 0.0;
     for (int i = tid; i < V; i += GGML_FAST_TOPP_BLOCK_SIZE) {
         const float raw = __ldg(row + i);
         const float v   = (temp == 1.0f) ? raw : (raw / temp);
         const float scaled_l = v - max_l;
-        local_sum += exp((double) scaled_l);
+        const double weight = exp((double) scaled_l);
+        local_sum += weight;
+        // A host float addition loses at most the smaller of the addend and half an ulp.
+        local_err += fmin(weight, 0.5 * FLT_EPSILON);
         if (scaled_l >= thresh1) {
             const int idx = atomicAdd(&s_count, 1);
             if (idx < GGML_FAST_TOPP_CAP) {
@@ -137,16 +142,21 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
         }
     }
     local_sum = fast_topp_warp_sum(local_sum);
+    local_err = fast_topp_warp_sum(local_err);
     if (lane == 0) {
         s_dsum[warp] = local_sum;
+        s_err[warp] = local_err;
     }
     __syncthreads();
 
     if (warp == 0) {
         double wsum = (lane < 8) ? s_dsum[lane] : 0.0;
+        double err = (lane < 8) ? s_err[lane] : 0.0;
         wsum = fast_topp_warp_sum(wsum);
+        err = fast_topp_warp_sum(err);
         if (lane == 0) {
             s_sum_exp = wsum;
+            s_err[0] = err;
         }
     }
     __syncthreads();
@@ -237,10 +247,19 @@ static __global__ void __launch_bounds__(GGML_FAST_TOPP_BLOCK_SIZE) k_fast_topp_
 
     if (tid == 0) {
         const int32_t mk = (min_keep > 1) ? min_keep : 1;
+        // Relative error bound for the host sum (sum >= 1, V * 2^-24 < 0.06), expf and prefix rounding.
+        const double margin = 1.2 * s_err[0] + (limit + 8) * FLT_EPSILON;
         float cum_p = 0.0f;
         int32_t n_kept = 0;
         for (int k = 0; k < limit; ++k) {
+            // The host partial sort has no token ID tie-breaker.
+            if (k + 1 < count && s_val[k] == s_val[k + 1]) {
+                break;
+            }
             cum_p += s_prob[k];
+            if (k + 1 >= mk && fabs((double) cum_p - top_p) <= margin) {
+                break;
+            }
             if (cum_p >= top_p && (k + 1) >= mk) {
                 n_kept = k + 1;
                 break;

@@ -865,7 +865,7 @@ bool common_sampler_can_fast_topp(const struct common_sampler * gsmpl) {
     if (p.reasoning_control || p.n_probs != 0) {
         return false;
     }
-    if (!(p.temp > 0.0f) || !std::isfinite(p.temp)) {
+    if (p.temp != 1.0f || p.min_keep < 0) {
         return false;
     }
     if (!(p.top_p > 0.0f) || !(p.top_p < 1.0f)) {
@@ -885,13 +885,9 @@ bool common_sampler_can_fast_topp(const struct common_sampler * gsmpl) {
     }
 
     bool has_top_p = false;
-    bool seen_temp = false;
     for (const auto type : p.samplers) {
-        if (type == COMMON_SAMPLER_TYPE_TEMPERATURE) {
-            seen_temp = true;
-        } else if (type == COMMON_SAMPLER_TYPE_TOP_P) {
-            // when temp != 1.0, fast-topp applies temp before top-p
-            if (p.temp != 1.0f && !seen_temp) {
+        if (type == COMMON_SAMPLER_TYPE_TOP_P) {
+            if (has_top_p) {
                 return false;
             }
             has_top_p = true;
@@ -923,8 +919,6 @@ bool common_sampler_can_fast_topp(const struct common_sampler * gsmpl) {
 }
 
 llama_token common_sampler_sample_fast_topp(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob) {
-    llama_synchronize(ctx);
-
     const float * ft = llama_get_fast_topp_ith(ctx, idx);
     if (ft != nullptr && ft[1] == 0.0f && ft[0] >= 1.0f) {
         const auto tm = gsmpl->tm();
@@ -949,9 +943,6 @@ llama_token common_sampler_sample_fast_topp(struct common_sampler * gsmpl, struc
         }
     }
 
-    if (ft != nullptr) {
-        llama_fetch_logits_ith(ctx, idx);
-    }
     const llama_token id = common_sampler_sample(gsmpl, ctx, idx);
     if (out_prob != nullptr) {
         *out_prob = 1.0f;

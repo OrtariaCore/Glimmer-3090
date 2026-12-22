@@ -1370,6 +1370,12 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
+    if (fast_topp_logits_skipped) {
+        for (int32_t j = 0; j < n_outputs; ++j) {
+            get_logits_ith(j - n_outputs);
+        }
+        fast_topp_logits_skipped = false;
+    }
     return logits.data;
 }
 
@@ -1404,14 +1410,24 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
-
     try {
         if (logits.data == nullptr) {
             throw std::runtime_error("no logits");
         }
-
         const int64_t j = output_resolve_row(i);
-        return logits.data + j*model.vocab.n_tokens();
+        const int64_t n_vocab = model.vocab.n_tokens();
+        float * dst = logits.data + j * n_vocab;
+        if (fast_topp_logits_skipped && last_t_logits != nullptr && j < last_t_logits_n_outputs) {
+            const int64_t raw_j = fast_topp_raw_row.empty() ? j : (int64_t) fast_topp_raw_row[j];
+            if (raw_j < 0 || raw_j >= last_t_logits_n_outputs) {
+                throw std::runtime_error("invalid raw row for fast_topp fallback");
+            }
+            ggml_backend_tensor_get(
+                last_t_logits, dst,
+                (size_t) raw_j * (size_t) n_vocab * sizeof(float),
+                (size_t) n_vocab * sizeof(float));
+        }
+        return dst;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -1449,36 +1465,6 @@ const float * llama_context::get_fast_topp_ith(int32_t i) {
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid fast_topp id %d, reason: %s\n", __func__, i, err.what());
         return nullptr;
-    }
-}
-
-float * llama_context::fetch_logits_ith(int32_t i) {
-    output_reorder();
-    try {
-        if (logits.data == nullptr) {
-            throw std::runtime_error("no logits");
-        }
-        const int64_t j = output_resolve_row(i);
-        const int64_t n_vocab = model.vocab.n_tokens();
-        float * dst = logits.data + j * n_vocab;
-        if (fast_topp_logits_skipped && last_t_logits != nullptr && j < last_t_logits_n_outputs) {
-            const int64_t raw_j = fast_topp_raw_row.empty() ? j : (int64_t) fast_topp_raw_row[j];
-            if (raw_j < 0 || raw_j >= last_t_logits_n_outputs) {
-                throw std::runtime_error("invalid raw row for fast_topp fallback");
-            }
-            ggml_backend_tensor_get(
-                last_t_logits, dst,
-                (size_t) raw_j * (size_t) n_vocab * sizeof(float),
-                (size_t) n_vocab * sizeof(float));
-        }
-        return dst;
-    } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
-#ifndef NDEBUG
-        GGML_ABORT("fatal error");
-#else
-        return nullptr;
-#endif
     }
 }
 
@@ -5343,12 +5329,6 @@ const float * llama_get_fast_topp_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_fast_topp_ith(i);
-}
-
-float * llama_fetch_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
-
-    return ctx->fetch_logits_ith(i);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

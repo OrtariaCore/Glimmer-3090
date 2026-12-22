@@ -1185,7 +1185,6 @@ extern "C" {
     // Enable or disable GPU fast top-p candidate extraction for the context.
     LLAMA_API void          llama_set_fast_topp(struct llama_context * ctx, float temp, float top_p, int32_t min_keep);
     LLAMA_API const float * llama_get_fast_topp_ith(struct llama_context * ctx, int32_t i);
-    LLAMA_API float *       llama_fetch_logits_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
