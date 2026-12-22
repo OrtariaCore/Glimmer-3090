@@ -1581,6 +1581,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_causal(gqa, GGML_TYPE_F16, 1024, 300, 700));
     }
 
+    // sizes around the K/V tiles, the query groups and the splits of the CUDA INT8 kernel
+    for (int kv : {4096, 4352}) {
+        for (int nb : {256, 257, 1022, 2048}) {
+            for (int n_past : {0, 63, 64, kv - nb - 1, kv - nb}) {
+                test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, kv, nb, n_past));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 1025));
+    test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 19969));
+
     for (int nb : { 1, 2, 8, 16 }) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 2, 1, 3}));
     }
