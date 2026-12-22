@@ -2293,6 +2293,8 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    // an I32 mask is a causal mask: element 0 holds n_past, query i1 attends to cells 0 .. n_past + i1
+    // it needs a single q slice, no bias and no kv_rows, supported by the CPU and CUDA backends
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

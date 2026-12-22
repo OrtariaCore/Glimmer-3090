@@ -334,6 +334,7 @@ struct test_flash_attn_ext : public test_case {
     const int64_t q_head_padding;
     const int64_t mask_heads;
     const bool mask_padded;
+    int64_t causal_past = -1; // >= 0: I32 causal mask
 
     std::string vars() override {
         return VARS_TO_STR20(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding, mask_heads, mask_padded);
@@ -406,7 +407,10 @@ struct test_flash_attn_ext : public test_case {
         ggml_set_name(v, "v");
 
         ggml_tensor * m = nullptr;
-        if (mask) {
+        if (mask && causal_past >= 0) {
+            m = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3); // only element 0 is read
+            ggml_set_name(m, "m");
+        } else if (mask) {
             m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, mask_padded ? GGML_PAD(nb, 32) : nb, mask_heads, nr23[1]);
             ggml_set_name(m, "m");
         }
@@ -432,7 +436,10 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (mask_heads > 1) {
+                if (t->type == GGML_TYPE_I32) {
+                    const int32_t data[3] = { (int32_t) causal_past, -1, -1 };
+                    ggml_backend_tensor_set(t, data, 0, sizeof(data));
+                } else if (mask_heads > 1) {
                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
                     for (int64_t b = 0; b < t->ne[3]; ++b) {
                         for (int64_t h = 0; h < t->ne[2]; ++h) {
@@ -459,6 +466,19 @@ struct test_flash_attn_ext : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+// query i sees the cells 0 .. n_past + i
+struct test_flash_attn_ext_causal : public test_flash_attn_ext {
+    test_flash_attn_ext_causal(int64_t gqa, ggml_type type_KV, int64_t kv, int64_t nb, int64_t n_past)
+        : test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}) {
+        GGML_ASSERT(n_past >= 0 && n_past + nb <= kv);
+        causal_past = n_past;
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VARS_TO_STR1(causal_past);
     }
 };
 
@@ -1545,6 +1565,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                 }
             }
         }
+    }
+
+    // implicit causal mask: K/V blocks before, at and after the diagonal
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_1}) {
+        for (int nb : {1, 8, 16, 31, 128, 256, 1024, 2048}) {
+            for (int n_past : {0, 1, 33, 255, 256, 1000, 3000, 4096}) {
+                if (n_past + nb <= 4096) {
+                    test_cases.emplace_back(new test_flash_attn_ext_causal(16, type_KV, 4096, nb, n_past));
+                }
+            }
+        }
+    }
+    for (int gqa : {2, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal(gqa, GGML_TYPE_F16, 1024, 300, 700));
     }
 
     for (int nb : { 1, 2, 8, 16 }) {

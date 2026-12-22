@@ -114,6 +114,10 @@ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_te
     }
 }
 
+static inline bool ggml_flash_attn_ext_has_causal_mask(const struct ggml_tensor * a) {
+    return a->src[3] && a->src[3]->type == GGML_TYPE_I32;
+}
+
 static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
     if (a->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;
