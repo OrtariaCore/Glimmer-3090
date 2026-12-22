@@ -612,6 +612,10 @@ public:
 
     // set when self_attn_mask is an implicit causal mask
     ggml_tensor * mask_causal = nullptr;
+
+    // set when self_attn_mask is built on the device from a common prefix and a dense tail
+    ggml_tensor * mask_prefix = nullptr;
+    ggml_tensor * mask_tail   = nullptr;
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {

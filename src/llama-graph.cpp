@@ -903,6 +903,17 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
             GGML_ASSERT(n_past >= 0);
             ggml_backend_tensor_set(mask_causal, &n_past, 0, sizeof(n_past));
         }
+    } else if (mask_tail) {
+        if (mask_tail->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(mask_prefix->buffer) && ggml_backend_buffer_is_host(mask_tail->buffer));
+            memset(mask_prefix->data, 0, ggml_nbytes(mask_prefix));
+            auto * row = (ggml_fp16_t *) mask_tail->data;
+            for (int64_t i = 0; i < mask_tail->ne[1]; ++i) {
+                std::fill(row, row + i + 1, ggml_fp32_to_fp16(0.0f));
+                std::fill(row + i + 1, row + mask_tail->ne[0], ggml_fp32_to_fp16(-INFINITY));
+                row += mask_tail->ne[0];
+            }
+        }
     } else {
         mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
@@ -919,6 +930,11 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
+    // The cell order can change even when the padded size stays the same.
+    if (mask_tail) {
+        return false;
+    }
+
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
@@ -4241,6 +4257,28 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa(bool ca
 
         if (causal_mask) {
             inp->mask_causal = build_attn_inp_causal_mask(mctx_cur->get_base(), inp->self_attn_mask);
+        }
+
+        auto & mask = inp->self_attn_mask;
+        if (!inp->mask_causal && cparams.flash_attn && cparams.causal_attn && cparams.offload_kqv && !hparams.use_alibi && !mask.rows &&
+                mask.n_kv >= 16384 && ubatch.n_tokens >= 128 && sched && ggml_backend_sched_get_n_backends(sched) == 2) {
+            const int32_t prefix = mctx_cur->get_base()->get_causal_prefix(ubatch);
+            if (prefix > 0) {
+                // Copy the common row once and broadcast it across queries on the device.
+                auto * zeros = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, prefix);
+                auto * tail  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, mask.n_kv - prefix, ubatch.n_tokens);
+                ggml_set_input(zeros);
+                ggml_set_input(tail);
+                auto * view = ggml_view_2d(ctx0, zeros, prefix, ubatch.n_tokens, 0, 0);
+                auto * full = ggml_concat(ctx0, view, tail, 0);
+                auto * backend = ggml_backend_sched_get_backend(sched, 0);
+                if (ggml_backend_supports_op(backend, full)) {
+                    ggml_backend_sched_set_tensor_backend(sched, full, backend);
+                    inp->mask_prefix = zeros;
+                    inp->mask_tail   = tail;
+                    mask.raw = full;
+                }
+            }
         }
     }
 
