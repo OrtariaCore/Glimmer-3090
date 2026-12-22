@@ -1,0 +1,22 @@
+[
+ {
+  "id": "bakery",
+  "title": "Three.js isometric diorama",
+  "prompt": "Create a single self-contained HTML file with Three.js (import it from https://unpkg.com/three@0.160.0/build/three.module.js via an import map) showing an isometric 3D diorama of a Parisian bakery at night: striped awning, glowing shop window with breads, a retro scooter, a small café table with two chairs, cobblestones, a street lamp with warm light and soft shadows. Slowly rotate the camera around the scene. No external assets besides Three.js. Output only the HTML code."
+ },
+ {
+  "id": "synth",
+  "title": "Skeuomorphic synth in pure HTML/CSS",
+  "prompt": "Create a single self-contained HTML file (pure HTML + CSS, minimal JS allowed) that renders a photorealistic skeuomorphic portable synthesizer inspired by the Teenage Engineering OP-1: brushed aluminium body, a colourful OLED screen with a waveform, four coloured rotary knobs, a two-octave keyboard with realistic keys, small labels and screws. Centered on a dark background, 1280x720 friendly. Output only the HTML code."
+ },
+ {
+  "id": "voxel",
+  "title": "Three.js voxel island",
+  "prompt": "Create a single self-contained HTML file with Three.js (import it from https://unpkg.com/three@0.160.0/build/three.module.js via an import map) that builds a 3D voxel floating island: grass and dirt blocks, a small waterfall falling off the edge, voxel trees, a tiny house with a red roof, clouds made of cubes, soft lighting with shadows and a sky gradient. The camera slowly orbits the island. Generate the voxels procedurally in code. Output only the HTML code."
+ },
+ {
+  "id": "solar",
+  "title": "Animated solar system (canvas)",
+  "prompt": "Create a single self-contained HTML file using a 2D canvas that animates the solar system seen from above: the Sun with a glowing corona, the 8 planets on elliptical orbits at relative speeds, Saturn's rings, the Moon orbiting Earth, an asteroid belt of small particles, a twinkling starfield, and planet name labels. Smooth 60 fps animation, full-window canvas. Output only the HTML code."
+ }
+]

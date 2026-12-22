@@ -35,6 +35,16 @@ Same GGUF files and same session on one RTX 3090. DFlash2 on both sides, Meta's 
 
 Raw results: [`glimmer/results/`](glimmer/results).
 
+## Web pages, one shot
+
+Same prompt and same seed on both engines, one run each. Page lengths differ, so each image also shows the tokens, the total time and the time per 1,000 tokens.
+
+![Bakery](glimmer/images/bakery.png)
+![Synth](glimmer/images/synth.png)
+![Solar system](glimmer/images/solar.png)
+
+Four prompts were run with two seeds. Glimmer-3090 had higher tok/s on all 8 pages and took 12 % less time per 1,000 tokens overall. The images are from the second seed. The fourth prompt, a voxel island, is not shown: our page crashed on a JavaScript error with the first seed, and a cloud hides the island in the opening view with the second. One run per engine says nothing about page quality. All 16 runs: [`glimmer/results/pages.jsonl`](glimmer/results/pages.jsonl).
+
 ## Loading
 
 | Launch to server ready | Memory-mapped (previous default) | 4 reader threads |
@@ -63,6 +73,16 @@ The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`. The default context 
 
 Use the script rather than plain `llama-server`: the decode optimizations are off by default.
 
+## Vision
+
+Image input works with the vision projector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`:
+
+```bash
+MMPROJ=models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf glimmer/serve.sh models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+```
+
+Checked on 4 short requests (a table, a chart, a logo, two images at once): every expected value was found, as with the baseline. With a 128K context it uses about 22.3 GB of VRAM. Video input is untested.
+
 ## What changed
 
 - **Prefill:** a matmul path for Q4_K weights whose block scales are constant, INT8 flash attention for long causal prefill, and an implicit causal mask that shrinks the compute buffer.
@@ -75,7 +95,7 @@ Use the script rather than plain `llama-server`: the decode optimizations are of
 - **1M context:** 14/16 codes retrieved against 15/16 with the older settings in one test. In another, 5/6 with `--spec-draft-n-max 7` and 6/6 with 15, the value used by the launch script. To use the older kernels above 262,144 tokens, set `GGML_CUDA_G256_MAX_KV=262144` and `GGML_CUDA_FATTN_INT8_MAX_KV=262144`.
 - **Not lossless.** The KV cache is quantized and INT8 attention is approximate. At 128K, on one document, the KL divergence to exact attention went from 0.0715 (same Q4_1 KV cache, new kernels off) to 0.0553. All codes were retrieved at 128K on both sides.
 - **JSON barely gains:** -1 % at 512, +8 % at 8K, +12 % at 32K.
-- **Tested on one RTX 3090 under Linux only.** Other GPUs, Windows, vision and parallel requests are untested.
+- **Tested on one RTX 3090 under Linux only.** Other GPUs, Windows, video and parallel requests are untested.
 
 ## Credits
 
