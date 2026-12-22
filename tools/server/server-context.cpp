@@ -742,6 +742,7 @@ struct server_slot {
             if (tree_n_seqs == 1) {
                 // L2b: 1-sequence tree using ancestor bitmask
                 const size_t n_nodes = spec_tree.nodes.size();
+                GGML_ASSERT(1 + n_nodes <= 32);
                 spec_tree_mask.resize(1 + n_nodes);
                 spec_tree_mask[0] = 1u;
                 for (size_t j = 0; j < n_nodes; ++j) {
@@ -2518,6 +2519,11 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            // disable early backend sampling for L2b tree at T > 0 so siblings are not sampled ahead of path walk
+            if (p11_l2_mode >= 2 && slot.tree_n_seqs == 1 && !common_sampler_is_argmax(slot.smpl.get())) {
+                use_backend_sampling = false;
+            }
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
@@ -2732,7 +2738,7 @@ private:
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
-            const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
+            const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
             const size_t max_probs = cur_p->size;
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
@@ -4401,12 +4407,24 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        const bool spec_reject = slot.use_spec_rejection();
-                        const bool use_tree = ((p11_l2_mode == 1 && slot.tree_n_seqs == common_speculative_tree::MAX_LEAVES_8SEQ) ||
-                                               (p11_l2_mode >= 2 && slot.tree_n_seqs == 1)) &&
-                            !spec_reject && common_sampler_is_argmax(slot.smpl.get()) &&
+                        const int32_t spec_n_max = common_speculative_n_max(spec.get());
+                        const bool tree_common_ok =
                             common_speculative_get_synth_probs(spec.get()).empty() &&
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+
+                        bool use_tree      = false;
+                        bool pass_result_q = false;
+                        if (params_base.speculative.draft.probabilistic && slot.use_spec_rejection()) {
+                            pass_result_q = true;
+                        } else if (p11_l2_mode >= 2 && slot.tree_n_seqs == 1) {
+                            use_tree = tree_common_ok &&
+                                (int32_t) llama_n_ubatch(ctx_tgt) >= 1 + spec_n_max &&
+                                spec_n_max <= 31;
+                        } else if (p11_l2_mode == 1 && slot.tree_n_seqs == common_speculative_tree::MAX_LEAVES_8SEQ) {
+                            use_tree = tree_common_ok &&
+                                !slot.use_spec_rejection() &&
+                                common_sampler_is_argmax(slot.smpl.get());
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting    = */ true,
@@ -4415,7 +4433,7 @@ private:
                             /* .id_last     = */ slot.sampled,
                             /* .prompt      = */ &slot.spec_prompt,
                             /* .result      = */ &slot.spec_draft,
-                            /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_q    = */ pass_result_q ? &slot.spec_draft_q : nullptr,
                             /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
                             /* .temp        = */ slot.task->params.sampling.temp,
                             /* .seed        = */ slot.task->params.sampling.seed,
@@ -4494,8 +4512,9 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        // next, batch any pending prompts without exceeding n_batch (keep L2b tree batch isolated)
+        const bool batch_has_l2b_tree = p11_l2_mode >= 2 && !slots.empty() && !slots[0].spec_tree.empty();
+        if (!batch_has_l2b_tree && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
@@ -5301,8 +5320,10 @@ private:
         // L2b: attach 1-sequence tree bitmask if slot 0 has a pending 1-seq tree batch
         const uint32_t * tree_mask_ptr = nullptr;
         int32_t          tree_mask_n   = 0;
-        if (p11_l2_mode >= 2 && !slots.empty() && !slots[0].spec_tree_mask.empty() &&
-                batch.view.size() == (int32_t) slots[0].spec_tree_mask.size()) {
+        if (p11_l2_mode >= 2 && !slots.empty() && !slots[0].spec_tree_mask.empty()) {
+            GGML_ASSERT(batch.view.size() == (int32_t) slots[0].spec_tree_mask.size() &&
+                batch.view.size() <= (int32_t) llama_n_ubatch(ctx_tgt) &&
+                "L2b tree batch must fit in one full ubatch");
             tree_mask_ptr = slots[0].spec_tree_mask.data();
             tree_mask_n   = (int32_t) slots[0].spec_tree_mask.size();
             llama_memory_set_tree_mask(llama_get_memory(ctx_tgt), tree_mask_ptr, tree_mask_n);
@@ -5577,10 +5598,12 @@ private:
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
 
                 const llama_pos pos0 = slot.prompt.tokens.pos_next() - 1;
-                std::vector<llama_token> ids;
-                std::vector<int32_t>     accepted_rows;
-                std::vector<llama_pos>   accepted_positions;
+                std::vector<llama_token>             ids;
+                std::vector<completion_token_output> outputs;
+                std::vector<int32_t>                 accepted_rows;
+                std::vector<llama_pos>               accepted_positions;
                 ids.reserve(n_draft + 1);
+                outputs.reserve(n_draft + 1);
                 accepted_rows.reserve(n_draft + 1);
                 accepted_positions.reserve(n_draft + 1);
 
@@ -5591,8 +5614,25 @@ private:
                 while (true) {
                     const int32_t row_idx = cur_node < 0 ? spec_i_batch[0] : spec_i_batch[cur_node + 1];
                     const llama_token id  = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, row_idx - off);
+
+                    // capture output probs before accept/next sample overwrites sampler candidates
+                    completion_token_output res_tok;
+                    res_tok.tok          = id;
+                    res_tok.text_to_send = common_token_to_piece(slot.ctx_tgt, id, accept_special_token(slot, id));
+                    res_tok.prob         = 1.0f;
+                    if (slot.task->params.sampling.n_probs > 0) {
+                        populate_token_probs(slot, res_tok, slot.task->params.post_sampling_probs, params_base.special, row_idx - off);
+                    } else {
+                        const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                        if (cur_p && cur_p->selected >= 0 && cur_p->selected < (int64_t) cur_p->size &&
+                                cur_p->data[cur_p->selected].id == id && cur_p->data[cur_p->selected].p > 0.0f) {
+                            res_tok.prob = cur_p->data[cur_p->selected].p;
+                        }
+                    }
+
                     common_sampler_accept(slot.smpl.get(), id, true);
                     ids.push_back(id);
+                    outputs.push_back(std::move(res_tok));
 
                     if (llama_vocab_is_eog(vocab, id)) {
                         break;
@@ -5677,15 +5717,10 @@ private:
                 slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
                 slot.sampled = ids.back();
 
-                for (size_t i = 0; i < ids.size(); ++i) {
-                    completion_token_output result;
-                    result.tok          = ids[i];
-                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-                    result.prob         = 1.0f;
-
+                for (size_t i = 0; i < outputs.size(); ++i) {
                     slot.stats.n_gen += 1;
 
-                    if (!process_token(result, slot)) {
+                    if (!process_token(outputs[i], slot)) {
                         slot.print_timings();
                         send_final_response(slot);
                         slot.release();

@@ -1879,10 +1879,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
 
-            // L2: 15-node fixed-size tree (greedy T==0 only; disabled when sampling/T>0 or near n_max end)
+            // L2: tree draft bounded to 31 nodes so root + nodes fits in a 32-bit bitmask
             const int32_t n_tree_nodes = n_block_tokens - 1;
             const bool build_tree = p11_l2_mode > 0 && dp.result_tree != nullptr && !sample &&
-                n_tree_nodes > 0 && (dp.n_max < 0 || dp.n_max >= n_tree_nodes);
+                n_tree_nodes > 0 && n_tree_nodes <= 31 && (dp.n_max < 0 || dp.n_max >= n_tree_nodes);
             if (build_tree) {
                 auto & tree = *dp.result_tree;
                 tree.clear();
@@ -1907,7 +1907,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 auto compute_lp = [&](int32_t pos_idx, int32_t pred_idx) {
                     const float * row    = lattice + (size_t) (beg + pos_idx) * lattice_stride;
                     const float * scores = row + top_k + (size_t) pred_idx * top_k;
-                    const float   t      = p11_l3 ? std::max(0.05f, p11_l3_tau + p11_l3_td * (float) (pos_idx - 1)) : 1.0f;
+                    const float   t      = p11_l3
+                        ? std::max(0.05f, p11_l3_tau + p11_l3_td * (float) (pos_idx - 1))
+                        : ((dp.temp > 0.0f && std::isfinite(dp.temp)) ? dp.temp : 1.0f);
                     const float   inv_t  = 1.0f / t;
                     float mx = scores[0] * inv_t;
                     for (int32_t k = 1; k < top_k; ++k) {
@@ -1935,6 +1937,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 while (!pq.empty() && (int32_t) tree.nodes.size() < n_tree_nodes) {
                     const heap_item it = pq.top();
                     pq.pop();
+                    const float * row = lattice + (size_t) (beg + it.depth) * lattice_stride;
+                    const llama_token tok = (llama_token) row[it.cand_idx];
+                    // skip duplicate (parent, token) candidates to keep each branch unique
+                    bool dup = false;
+                    for (const auto & existing : tree.nodes) {
+                        if (existing.parent == it.parent && existing.token == tok) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        continue;
+                    }
                     const bool adds_leaf = (it.parent < 0) ? true : has_child[it.parent];
                     if (adds_leaf && n_leaves >= max_leaves) {
                         continue;
@@ -1946,8 +1961,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         has_child[it.parent] = true;
                     }
                     const int32_t me = (int32_t) tree.nodes.size();
-                    const float * row = lattice + (size_t) (beg + it.depth) * lattice_stride;
-                    tree.nodes.push_back({ (llama_token) row[it.cand_idx], it.parent, it.depth, 0 });
+                    tree.nodes.push_back({ tok, it.parent, it.depth, 0 });
                     if (it.depth < n_tree_nodes) {
                         compute_lp(it.depth + 1, it.cand_idx);
                         for (int32_t k = 0; k < top_k; ++k) {
@@ -2014,7 +2028,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<int32_t> sorted_idx;
 
             int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
+            const int32_t n_chain_max = dp.n_max >= 0 ? std::min(n_block_tokens - 1, dp.n_max) : n_block_tokens - 1;
+            for (int32_t i = 1; i <= n_chain_max; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * lattice_stride;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;

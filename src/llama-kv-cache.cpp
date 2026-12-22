@@ -440,6 +440,7 @@ void llama_kv_cache::set_tree_mask(const uint32_t * mask, int32_t n_tokens) {
     if (mask == nullptr || n_tokens <= 0) {
         tree_mask.clear();
     } else {
+        GGML_ASSERT(n_tokens <= 32 && "tree_mask is a 32-bit bitmask");
         tree_mask.assign(mask, mask + n_tokens);
     }
 }
@@ -451,6 +452,7 @@ void llama_kv_cache::tree_prune_cells(llama_seq_id seq_id, uint32_t keep_mask) {
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    GGML_ASSERT(last_tree_cells.size() <= 32);
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
@@ -1278,7 +1280,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         head = sinfo.idxs[s].back() + 1;
     }
 
-    if (!tree_mask.empty() && sinfo.n_stream() == 1 && sinfo.size() == tree_mask.size()) {
+    if (!tree_mask.empty()) {
+        GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == tree_mask.size() && "L2b tree ubatch must not be split");
         last_tree_cells = sinfo.idxs[0];
     } else {
         last_tree_cells.clear();
@@ -2031,7 +2034,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
 
         // P11 L2b: patch the n_tokens x n_tokens intra-tree attention mask onto the exact tree cell columns
-        if (n_stream == 1 && !tree_mask.empty() && tree_mask.size() == n_tokens && last_tree_cells.size() == n_tokens) {
+        if (!tree_mask.empty()) {
+            GGML_ASSERT(n_stream == 1 && tree_mask.size() == n_tokens && last_tree_cells.size() == n_tokens && "L2b tree mask size mismatch");
             std::vector<int64_t> col_of(n_tokens, -1);
             if (rows == nullptr) {
                 for (uint32_t k = 0; k < n_tokens; ++k) {
