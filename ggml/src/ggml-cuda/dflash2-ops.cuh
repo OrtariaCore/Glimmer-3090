@@ -3,7 +3,7 @@
 // Fused DFlash2 dynamic grouped causal convolution and selector lattice ops for CUDA.
 // Vectorized BF16 uint2 unpacking in k_dflash2_selector adapted from Strata
 // (MIT License, Copyright (c) Strata contributors;
-//  source: /home/leandro/src/ext/strata/engine/src/glimmer/glimmer_kernels.cuh:5978-6000).
+//  source: https://github.com/Niko1221/Strata : engine/src/glimmer/glimmer_kernels.cuh:5978-6000).
 
 #include "common-context.cuh"
 #include "common-launch.cuh"

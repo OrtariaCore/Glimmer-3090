@@ -1161,7 +1161,7 @@ static __global__ void mul_mat_q_few_glu(
 
 // Fused 3-matrix Q4_K kernel (e.g. Q+K+V) sharing one quantized src1.
 // Design inspired by k_tc16_q4k_multi_cpasync in Strata:
-//   /home/leandro/src/ext/strata/engine/src/glimmer/glimmer_tc16.cuh:633
+//   https://github.com/Niko1221/Strata : engine/src/glimmer/glimmer_tc16.cuh:633
 //   MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors
 template <ggml_type type, int ncg, int nmt>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)

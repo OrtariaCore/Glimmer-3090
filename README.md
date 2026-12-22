@@ -1,103 +1,76 @@
-# llama.cpp
+# GlimmerChonk-3090
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+**Muse Glimmer 1.5 30B on one RTX 3090: about 108 tok/s generation and 2,400 tok/s prefill at 8K, with Meta's recommended sampling.**
 
-<div align="center">
+A llama.cpp fork with CUDA kernels and DFlash2 speculative decoding tuned for the RTX 3090. It runs the unmodified Unsloth GGUF. Part of [OrtariaCore](https://github.com/OrtariaCore).
 
-<b>LLM inference in C/C++</b>
+[Model files on Hugging Face](https://huggingface.co/OrtariaCore/GlimmerChonk-3090-GGUF)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+## Speed
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+| Generation, tok/s | llama.cpp baseline | GlimmerChonk | Median gain per run |
+|---|---:|---:|---:|
+| 512 | 96.7 | **111.3** | **+26 %** |
+| 8K | 86.7 | **107.9** | **+26 %** |
+| 32K | 79.5 | **112.4** | **+21 %** |
+| 128K (one text, 2 draws) | 108.7 | **124.4** | **+14 %** |
 
-</div>
+| Prefill, tok/s | llama.cpp baseline | GlimmerChonk | Gain |
+|---|---:|---:|---:|
+| 512 | 1,407 | **1,988** | **+41 %** |
+| 8K | 1,537 | **2,408** | **+57 %** |
+| 32K | 1,458 | **2,321** | **+59 %** |
+| 128K | 1,176 | **1,982** | **+69 %** |
 
-## Description
+| Generation at 8K, tok/s | Baseline | GlimmerChonk | Median gain per run |
+|---|---:|---:|---:|
+| Code | 86.7 | **107.9** | +28 % |
+| Prose | 63.0 | **78.6** | +32 % |
+| Maths | 179.2 | **208.3** | +13 % |
+| JSON | 190.7 | 193.0 | +8 % |
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+Same GGUF files and same session on one RTX 3090. DFlash2 on both sides, Meta's recommended sampling: temperature 1, top_p 0.95, top_k 64. Up to 32K: 12 texts (code, prose, JSON, maths), 2 draws each, 384 generated tokens; GlimmerChonk is faster in 68 of 72 runs. The first two generation columns are medians over all runs, so their ratio is not the median gain. At 128K they are means of 2 draws and the gain is their ratio.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+**The two sides do not use the same settings.** The baseline is llama.cpp `79513e8` with an F16 KV cache and `-ub 512`. GlimmerChonk uses a Q4_1 KV cache on the global layers and `-ub 2048`. The tables compare two complete setups, so part of the prefill gain comes from the larger micro-batch.
+
+Raw results: [`glimmerchonk/results/`](glimmerchonk/results).
 
 ## Quick start
 
-A few options to get `llama.cpp` installed on your machine:
+Linux, CUDA toolkit, 24 GB GPU.
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+git clone --depth 1 https://github.com/OrtariaCore/GlimmerChonk-3090
+cd GlimmerChonk-3090
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86-real
+cmake --build build -j 8 --target llama-server
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+hf download OrtariaCore/GlimmerChonk-3090-GGUF --include "*.gguf" --local-dir models
+
+glimmerchonk/serve.sh models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`. The default context is 131,072 tokens; set `CTX`, `HOST` or `PORT` to change it. The 128K benchmark used about 19 GB of VRAM. The benchmarks ran with `--reasoning-effort low`, which you can add at the end of the command.
 
-Once installed:
+Use the script rather than plain `llama-server`: the decode optimizations are off by default.
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+## What changed
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
-```
+- **Prefill:** a matmul path for Q4_K weights whose block scales are constant, INT8 flash attention for long causal prefill, and an implicit causal mask that shrinks the compute buffer.
+- **Generation:** a 15-node DFlash2 draft tree that works at temperature 1, separate draft arenas, and fused Q4_K feed-forward kernels.
+- **Memory:** Q4_1 KV cache on the global layers, F16 on the sliding-window layers.
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Limits
 
-## Documentation
+- **1M context is experimental.** Recall was weaker than with the older settings: 14/16 against 15/16 in one test. In another, one code out of 6 was lost with `--spec-draft-n-max 7`, none with 15. The cause is not known. To use the older kernels above 262,144 tokens, set `GGML_CUDA_G256_MAX_KV=262144` and `GGML_CUDA_FATTN_INT8_MAX_KV=262144`.
+- **Not lossless.** The KV cache is quantized and INT8 attention is approximate. At 128K, on one document, the KL divergence to exact attention went from 0.0715 (same Q4_1 KV cache, new kernels off) to 0.0553. All codes were retrieved at 128K on both sides.
+- **JSON barely gains:** -1 % at 512, +8 % at 8K, +12 % at 32K.
+- **Tested on one RTX 3090 under Linux only.** Other GPUs, Windows, vision and parallel requests are untested.
 
-#### Tools
+## Credits
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and the ggml authors. The original README is in [README-llama.cpp.md](README-llama.cpp.md).
+- Meta for [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), and [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) for the GGUF files.
+- [Strata](https://github.com/Niko1221/Strata) (MIT): parts of the DFlash2 selector and Q4_K kernels are adapted from or inspired by it. See [licenses/LICENSE-strata](licenses/LICENSE-strata).
 
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Code: MIT. Model: Apache 2.0, see also [Meta's usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md).
