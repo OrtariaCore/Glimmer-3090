@@ -335,6 +335,8 @@ struct test_flash_attn_ext : public test_case {
     const int64_t mask_heads;
     const bool mask_padded;
     int64_t causal_past = -1; // >= 0: I32 causal mask
+    int64_t q_view_offs = 0;     // in elements, needs q_head_padding
+    int64_t kv_view_heads = 0;   // first head of the K/V views
 
     std::string vars() override {
         return VARS_TO_STR20(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding, mask_heads, mask_padded);
@@ -371,7 +373,7 @@ struct test_flash_attn_ext : public test_case {
             ggml_tensor * t;
             if (is_view) {
                 ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0], 2*ne_perm[1], ne_perm[2], ne_perm[3]);
-                t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], 0);
+                t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], kv_view_heads*t0->nb[1]);
             } else {
                 t = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3]);
             }
@@ -384,7 +386,7 @@ struct test_flash_attn_ext : public test_case {
         ggml_tensor * q = create_permuted(GGML_TYPE_F32, hsk_padded + q_head_padding, nb, nh*nr23[0], nr23[1], false);
         if (q_head_padding > 0) {
             ggml_set_name(q, "q_padded");
-            q = ggml_view_4d(ctx, q, hsk_padded, q->ne[1], q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3], 0);
+            q = ggml_view_4d(ctx, q, hsk_padded, q->ne[1], q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3], q_view_offs*q->nb[0]);
         }
         ggml_set_name(q, "q");
 
@@ -471,14 +473,72 @@ struct test_flash_attn_ext : public test_case {
 
 // query i sees the cells 0 .. n_past + i
 struct test_flash_attn_ext_causal : public test_flash_attn_ext {
-    test_flash_attn_ext_causal(int64_t gqa, ggml_type type_KV, int64_t kv, int64_t nb, int64_t n_past)
-        : test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}) {
+    test_flash_attn_ext_causal(int64_t gqa, ggml_type type_KV, int64_t kv, int64_t nb, int64_t n_past, int64_t q_head_padding = 0)
+        : test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, q_head_padding) {
         GGML_ASSERT(n_past >= 0 && n_past + nb <= kv);
         causal_past = n_past;
     }
 
     std::string vars() override {
         return test_flash_attn_ext::vars() + "," + VARS_TO_STR1(causal_past);
+    }
+};
+
+// special Q and V values, and shifted views
+struct test_flash_attn_ext_causal_values : public test_flash_attn_ext_causal {
+    const std::string values;
+
+    test_flash_attn_ext_causal_values(const std::string & values, int64_t nb, int64_t n_past)
+        : test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 4096, nb, n_past, values == "q_shifted" ? 4 : 0), values(values) {
+        q_view_offs   = values == "q_shifted"  ? 4 : 0;
+        kv_view_heads = values == "kv_shifted" ? 2 : 0;
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext_causal::vars() + "," + VARS_TO_STR1(values);
+    }
+
+    float v_scale(int64_t ik) const {
+        if (values == "v_zero") {
+            return ik % 64 == 5 ? 0.0f : 1e-3f;
+        }
+        if (values == "v_zero_tile") {
+            return ik/64 % 3 == 1 ? 0.0f : 1e-3f;
+        }
+        if (values == "v_scales") {
+            return std::pow(10.0f, -float(ik % 4));
+        }
+        return 1.0f;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_causal::initialize_tensors(ctx);
+
+        std::mt19937 rng(1234);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        if (values == "q_tiny" || values == "q_zero") {
+            ggml_tensor * q = ggml_get_tensor(ctx, "q");
+            std::vector<float> data(ggml_nelements(q));
+            for (float & x : data) {
+                x = values == "q_tiny" ? 1e-28f*dist(rng) : 0.0f;
+            }
+            ggml_backend_tensor_set(q, data.data(), 0, ggml_nbytes(q));
+        }
+        if (values[0] == 'v') {
+            ggml_tensor * v = ggml_get_tensor(ctx, "v");
+            std::vector<float>   row(hsv);
+            std::vector<uint8_t> data(ggml_row_size(v->type, hsv));
+            for (int64_t ik = 0; ik < kv; ++ik) {
+                for (int64_t ih = 0; ih < nh; ++ih) {
+                    for (float & x : row) {
+                        x = v_scale(ik)*dist(rng);
+                    }
+                    ggml_quantize_chunk(v->type, row.data(), data.data(), 0, 1, hsv, nullptr);
+                    ggml_backend_tensor_set(v, data.data(), ik*v->nb[1] + ih*v->nb[2], data.size());
+                }
+            }
+        }
     }
 };
 
@@ -1579,6 +1639,22 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     for (int gqa : {2, 4, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_causal(gqa, GGML_TYPE_F16, 1024, 300, 700));
+    }
+
+    // sizes around the K/V tiles, the query groups and the splits of the CUDA INT8 kernel
+    for (int kv : {4096, 4352}) {
+        for (int nb : {256, 257, 1022, 2048}) {
+            for (int n_past : {0, 63, 64, kv - nb - 1, kv - nb}) {
+                test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, kv, nb, n_past));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 1025));
+    test_cases.emplace_back(new test_flash_attn_ext_causal(16, GGML_TYPE_Q4_1, 20480, 511, 19969));
+    for (const char * values : {"v_zero", "v_zero_tile", "v_scales", "q_tiny", "q_zero", "q_shifted", "kv_shifted"}) {
+        for (int n_past : {0, 3800}) {
+            test_cases.emplace_back(new test_flash_attn_ext_causal_values(values, 257, n_past));
+        }
     }
 
     for (int nb : { 1, 2, 8, 16 }) {
