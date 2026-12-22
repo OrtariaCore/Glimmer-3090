@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "mmvq.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -1007,7 +1008,8 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
 
-        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
+        if (nrows <= MMVQ_MAX_BATCH_SIZE &&
+                nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
             bool written = false;
             rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {

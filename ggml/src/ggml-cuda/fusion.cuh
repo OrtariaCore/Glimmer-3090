@@ -37,3 +37,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// [TAG_CONVERT_SCRATCH] scratch buffer usable by mmq-few for src1 and layout (1: D4, 2: DS4), or nullptr
+ggml_tensor * ggml_cuda_convert_scratch_for_mmq_few(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, bool & already_valid);

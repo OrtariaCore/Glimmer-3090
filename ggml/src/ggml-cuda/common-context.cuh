@@ -165,8 +165,9 @@ struct ggml_cuda_internal_async;
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
 // The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
 enum ggml_cuda_convert_param {
-    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
-    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_NROWS  = 0, // rows written in the current graph_compute call, 0: none
+    GGML_CUDA_CONVERT_PARAM_TYPE   = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_LAYOUT = 2, // 0: block_q8_1 (MMVQ), 1: mmq_few D4, 2: mmq_few DS4
 };
 
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
@@ -199,11 +200,12 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
-    // at the producer: nrows rows of type were written to the scratch
-    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+    // at the producer: nrows rows of type and layout were written to the scratch
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type, const int32_t layout = 0) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS,  (int32_t) nrows);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,   (int32_t) type);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT, layout);
         convert_written.push_back(scratch);
     }
 
