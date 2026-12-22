@@ -1967,6 +1967,33 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         ++leaf_seq;
                     }
                 }
+                // Sort nodes by ascending depth (stable) so positions in the verification batch
+                // are non-decreasing for both 1-seq (L2b) and 8-seq (L2a), while keeping parent < child.
+                const int32_t n_built = (int32_t) tree.nodes.size();
+                if (n_built > 1) {
+                    std::vector<int32_t> perm(n_built);
+                    for (int32_t i = 0; i < n_built; ++i) {
+                        perm[i] = i;
+                    }
+                    std::stable_sort(perm.begin(), perm.end(), [&](int32_t a, int32_t b) {
+                        return tree.nodes[a].depth < tree.nodes[b].depth;
+                    });
+                    std::vector<int32_t> inv(n_built);
+                    for (int32_t i = 0; i < n_built; ++i) {
+                        inv[perm[i]] = i;
+                    }
+                    std::vector<common_speculative_tree_node> sorted;
+                    sorted.reserve(n_built);
+                    for (int32_t i = 0; i < n_built; ++i) {
+                        auto nd = tree.nodes[perm[i]];
+                        if (nd.parent >= 0) {
+                            nd.parent = inv[nd.parent];
+                        }
+                        sorted.push_back(nd);
+                    }
+                    tree.nodes = std::move(sorted);
+                }
+
                 tree.n_leaves = leaf_seq;
                 if ((int32_t) tree.nodes.size() < params.n_min) {
                     tree.clear();
