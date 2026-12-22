@@ -2033,9 +2033,19 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         llama_sampler_chain_n(sampler) > 0;
 
     if (sampler && can_offload) {
-        auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+        bool already_init = false;
+        for (const auto & entry : sampling.samplers) {
+            if (entry.second == sampler) {
+                already_init = true;
+                break;
+            }
+        }
 
-        sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        if (!already_init) {
+            auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+
+            sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        }
 
         sampling.samplers[seq_id] = sampler;
 
