@@ -50,6 +50,13 @@ int main(int argc, char ** argv) {
     assert(!is_argmax(model.get(), [](P & p) { p.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"a\""); }));
     assert(!is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_INFILL }; }));
 
+    // temp = 0, but the chain does not end with a greedy sampler
+    assert(!is_argmax(model.get(), [](P & p) { p.samplers = {}; }));
+    assert(!is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P }; }));
+    assert(!is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_P }; }));
+    assert( is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE }; }));
+    assert( is_argmax(model.get(), [](P & p) { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K }; p.top_k = 1; }));
+
     llama_backend_free();
 
     printf("OK\n");

@@ -866,8 +866,14 @@ bool common_sampler_is_argmax(const struct common_sampler * gsmpl) {
         return false;
     }
 
+    // temp = 0 is not enough: without a final temperature (or top-k = 1) sampler, the chain ends with a random draw
+    const int n_smpl = llama_sampler_chain_n(gsmpl->chain);
+    if (n_smpl == 0 || std::strcmp(llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, n_smpl - 1)), "greedy") != 0) {
+        return false;
+    }
+
     // covers the user logit bias and the suppressed tokens of the model
-    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
+    for (int i = 0; i < n_smpl; ++i) {
         if (std::strcmp(llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i)), "logit-bias") == 0) {
             return false;
         }
